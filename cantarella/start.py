@@ -196,6 +196,28 @@ def parse_telegram_link(text):
         to_id = int(m.group(3)) if m.group(3) else from_id
         return "public", m.group(1), from_id, to_id
     return None, None, None, None
+# --------------------------------------------------------
+# Dump chat (/setchat) support
+# The id saved by /setchat was stored in the DB but never read
+# here, so every file was only ever sent back to the bot chat.
+# Returns (destination_chat_id, error_text_or_None).
+# If no dump chat is set (or it is not reachable) the user's own
+# chat is used, so nothing is ever lost.
+# --------------------------------------------------------
+async def get_dest_chat(client, user_id, fallback_chat):
+    try:
+        dump = await db.get_dump_chat(user_id)
+    except Exception as e:
+        logger.error(f"get_dump_chat failed: {e}")
+        return fallback_chat, None
+    if not dump:
+        return fallback_chat, None
+    try:
+        await client.get_chat(dump)
+        return dump, None
+    except Exception as e:
+        logger.error(f"Dump chat {dump} not accessible: {e}")
+        return fallback_chat, f"{dump} -> {e}"
 async def downstatus(client, statusfile, message, chat):
     while not os.path.exists(statusfile):
         await asyncio.sleep(3)
@@ -388,6 +410,18 @@ async def save(client: Client, message: Message):
                 parse_mode=enums.ParseMode.HTML
             )
         batch_temp.IS_BATCH[message.from_user.id] = False
+        dest_chat, dest_err = await get_dest_chat(client, message.from_user.id, message.chat.id)
+        if dest_err:
+            try:
+                await message.reply_text(
+                    "<b>⚠️ Dump Chat Not Accessible</b>\n\n"
+                    "<i>Make sure the bot is added as admin in that chat (with permission to post). "
+                    "Sending files here instead.</i>\n"
+                    f"<code>{dest_err}</code>",
+                    parse_mode=enums.ParseMode.HTML
+                )
+            except Exception:
+                pass
         is_private_link = kind == "private"
         is_public_link = kind == "public"
         for msgid in range(fromID, toID + 1):
@@ -397,17 +431,37 @@ async def save(client: Client, message: Message):
            
             if is_public_link:
                 try:
-                    await client.copy_message(
-                        chat_id=message.chat.id,
-                        from_chat_id=target,
-                        message_id=msgid,
-                        reply_to_message_id=message.id
-                    )
+                    if dest_chat != message.chat.id:
+                        await client.copy_message(
+                            chat_id=dest_chat,
+                            from_chat_id=target,
+                            message_id=msgid
+                        )
+                    else:
+                        await client.copy_message(
+                            chat_id=message.chat.id,
+                            from_chat_id=target,
+                            message_id=msgid,
+                            reply_to_message_id=message.id
+                        )
                     await db.add_traffic(message.from_user.id)
                     await asyncio.sleep(1)
                     continue
                 except Exception as e:
-                    pass
+                    if dest_chat != message.chat.id:
+                        logger.error(f"Copy to dump chat {dest_chat} failed: {e}")
+                        try:
+                            await client.copy_message(
+                                chat_id=message.chat.id,
+                                from_chat_id=target,
+                                message_id=msgid,
+                                reply_to_message_id=message.id
+                            )
+                            await db.add_traffic(message.from_user.id)
+                            await asyncio.sleep(1)
+                            continue
+                        except Exception:
+                            pass
             user_data = await db.get_session(message.from_user.id)
             if user_data is None:
                 await message.reply(
@@ -431,14 +485,24 @@ async def save(client: Client, message: Message):
             except Exception as e:
                 batch_temp.IS_BATCH[message.from_user.id] = True
                 return await message.reply(f"<b>❌ Authentication Failed</b>\n\n<i>Your session may have expired. Please /logout and /login again.</i>\n<code>{e}</code>", parse_mode=enums.ParseMode.HTML)
-            await handle_restricted_content(client, acc, message, target, msgid)
+            await handle_restricted_content(client, acc, message, target, msgid, dest_chat)
             try:
                 await acc.disconnect()
             except Exception:
                 pass
             await asyncio.sleep(1)  # Turbo: shorter gap between consecutive saves
+        if dest_chat != message.chat.id and not batch_temp.IS_BATCH.get(message.from_user.id):
+            try:
+                await message.reply_text(
+                    f"<b>✅ Task Finished</b>\n<i>Files were forwarded to your dump chat:</i> <code>{dest_chat}</code>",
+                    parse_mode=enums.ParseMode.HTML
+                )
+            except Exception:
+                pass
         batch_temp.IS_BATCH[message.from_user.id] = True
-async def handle_restricted_content(client: Client, acc, message: Message, chat_target, msgid):
+async def handle_restricted_content(client: Client, acc, message: Message, chat_target, msgid, dest_chat=None):
+    if dest_chat is None:
+        dest_chat = message.chat.id
     try:
         msg: Message = await acc.get_messages(chat_target, msgid)
     except Exception as e:
@@ -487,9 +551,14 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
             return
     if msg_type == "Text":
         try:
-            await client.send_message(message.chat.id, msg.text, entities=msg.entities, parse_mode=enums.ParseMode.HTML)
+            await client.send_message(dest_chat, msg.text, entities=msg.entities, parse_mode=enums.ParseMode.HTML)
             return
         except:
+            if dest_chat != message.chat.id:
+                try:
+                    await client.send_message(message.chat.id, msg.text, entities=msg.entities, parse_mode=enums.ParseMode.HTML)
+                except:
+                    pass
             return
     await db.add_traffic(message.from_user.id)
     smsg = await client.send_message(message.chat.id, '<b>⬇️ Starting Download...</b>', reply_to_message_id=message.id, parse_mode=enums.ParseMode.HTML)
@@ -538,14 +607,32 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
             final_caption = script.CAPTION.format(file_name=file.split("/")[-1])
             if msg.caption:
                 final_caption += f"\n\n{msg.caption}"
-        if msg_type == "Document":
-            await client.send_document(message.chat.id, file, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
-        elif msg_type == "Video":
-            await client.send_video(message.chat.id, file, duration=msg.video.duration, width=msg.video.width, height=msg.video.height, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
-        elif msg_type == "Audio":
-            await client.send_audio(message.chat.id, file, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
-        elif msg_type == "Photo":
-            await client.send_photo(message.chat.id, file, caption=final_caption)
+        async def _deliver(target_chat):
+            if msg_type == "Document":
+                await client.send_document(target_chat, file, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
+            elif msg_type == "Video":
+                await client.send_video(target_chat, file, duration=msg.video.duration, width=msg.video.width, height=msg.video.height, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
+            elif msg_type == "Audio":
+                await client.send_audio(target_chat, file, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
+            elif msg_type == "Photo":
+                await client.send_photo(target_chat, file, caption=final_caption)
+        try:
+            await _deliver(dest_chat)
+        except Exception as send_err:
+            # Dump chat send failed (e.g. bot can't post there) -> fall back to the user's chat
+            if dest_chat != message.chat.id and "Cancelled" not in str(send_err):
+                logger.error(f"Send to dump chat {dest_chat} failed: {send_err}")
+                try:
+                    await client.send_message(
+                        message.chat.id,
+                        f"<b>⚠️ Could not send to dump chat</b> <code>{dest_chat}</code>\n<code>{send_err}</code>\n<i>Sending here instead.</i>",
+                        parse_mode=enums.ParseMode.HTML
+                    )
+                except Exception:
+                    pass
+                await _deliver(message.chat.id)
+            else:
+                raise
        
     except Exception as e:
          await smsg.edit(f"Upload Failed: {e}")
