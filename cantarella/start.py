@@ -9,6 +9,7 @@ import shutil
 import pyrogram
 import requests
 import hashlib 
+import html
 from pyrogram import Client, filters, enums
 from pyrogram.errors import (
     FloodWait, UserIsBlocked, InputUserDeactivated, UserAlreadyParticipant,
@@ -16,6 +17,16 @@ from pyrogram.errors import (
 )
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InputMediaPhoto, ReplyKeyboardRemove
 from config import API_ID, API_HASH, ERROR_MESSAGE
+import pyrogram.errors as _perr
+# Errors that mean "the dump chat itself can't be written to" -> stop the task, never mix destinations
+FATAL_DEST_ERRORS = tuple(
+    getattr(_perr, _n) for _n in (
+        "ChatWriteForbidden", "ChatAdminRequired", "ChannelPrivate", "PeerIdInvalid",
+        "ChannelInvalid", "UserBannedInChannel", "ChatSendMediaForbidden",
+        "ChatSendDocsForbidden", "ChatSendPhotosForbidden", "ChatSendVideosForbidden",
+        "ChatSendAudiosForbidden",
+    ) if hasattr(_perr, _n)
+)
 from database.db import db
 import math
 from logger import LOGGER
@@ -218,6 +229,46 @@ async def get_dest_chat(client, user_id, fallback_chat):
     except Exception as e:
         logger.error(f"Dump chat {dump} not accessible: {e}")
         return fallback_chat, f"{dump} -> {e}"
+# --------------------------------------------------------
+# FIXED DESTINATION HELPERS
+# Old behaviour: any error while sending to the dump chat (FloodWait,
+# slow channel, etc.) silently re-sent that ONE item to the bot chat,
+# so a batch ended up half in the channel and half in the bot.
+# Now: FloodWait is waited out and retried on the SAME destination,
+# and the destination never changes in the middle of a task.
+# --------------------------------------------------------
+async def send_with_retry(factory, retries=6):
+    for _ in range(retries):
+        try:
+            return await factory()
+        except FloodWait as e:
+            wait = int(getattr(e, "value", 5)) + 1
+            logger.warning(f"FloodWait {wait}s while sending, retrying same destination...")
+            await asyncio.sleep(wait)
+    return await factory()
+def is_fatal_dest_error(err):
+    return bool(FATAL_DEST_ERRORS) and isinstance(err, FATAL_DEST_ERRORS)
+def build_batch_status(done, failed, skipped, total, dest_label, state, elapsed):
+    processed = done + failed + skipped
+    remaining = max(total - processed, 0)
+    pct = (processed * 100 / total) if total else 100
+    filled = int(pct / 5)
+    bar = "█" * filled + "░" * (20 - filled)
+    eta = (elapsed / processed) * remaining if processed and remaining else 0
+    return (
+        f"<b>📦 Batch Forward Progress</b>\n"
+        f"<blockquote>"
+        f"<b>{bar} {pct:.1f}%</b>\n"
+        f"<b>✅ Forwarded:</b> <code>{done}</code>\n"
+        f"<b>⏳ Remaining:</b> <code>{remaining}</code>\n"
+        f"<b>⚠️ Failed/Skipped:</b> <code>{failed + skipped}</code>\n"
+        f"<b>📊 Total:</b> <code>{total}</code>\n"
+        f"<b>📍 Sending to:</b> {dest_label}\n"
+        f"<b>⏱ Elapsed:</b> <code>{TimeFormatter(elapsed * 1000)}</code>\n"
+        f"<b>⏳ ETA:</b> <code>{TimeFormatter(eta * 1000)}</code>"
+        f"</blockquote>\n"
+        f"<b>{state}</b>"
+    )
 async def downstatus(client, statusfile, message, chat):
     while not os.path.exists(statusfile):
         await asyncio.sleep(3)
@@ -424,85 +475,143 @@ async def save(client: Client, message: Message):
                 pass
         is_private_link = kind == "private"
         is_public_link = kind == "public"
+        use_dump = dest_chat != message.chat.id
+        total = toID - fromID + 1
+        stats = {"done": 0, "failed": 0, "skipped": 0}
+        start_ts = time.time()
+        dest_label = "<i>This chat</i>"
+        if use_dump:
+            try:
+                _c = await client.get_chat(dest_chat)
+                dest_label = f"{html.escape(_c.title or 'Dump Chat')} (<code>{dest_chat}</code>)"
+            except Exception:
+                dest_label = f"<code>{dest_chat}</code>"
+        # Overall progress message (always in the BOT chat) -> shows how much is forwarded / remaining
+        pmsg = None
+        last_edit = [0.0]
+        if total > 1 or use_dump:
+            try:
+                pmsg = await client.send_message(
+                    message.chat.id,
+                    build_batch_status(0, 0, 0, total, dest_label, "⚡ Starting...", 0),
+                    reply_to_message_id=message.id,
+                    parse_mode=enums.ParseMode.HTML
+                )
+            except Exception as e:
+                logger.error(f"Could not send progress message: {e}")
+        async def update_progress(state="⚡ Processing...", force=False):
+            if pmsg is None:
+                return
+            now = time.time()
+            if not force and (now - last_edit[0]) < 3:
+                return
+            last_edit[0] = now
+            try:
+                await pmsg.edit_text(
+                    build_batch_status(stats["done"], stats["failed"], stats["skipped"], total, dest_label, state, now - start_ts),
+                    parse_mode=enums.ParseMode.HTML
+                )
+            except FloodWait:
+                pass
+            except Exception:
+                pass
+        fatal_stop = False
         for msgid in range(fromID, toID + 1):
            
             if batch_temp.IS_BATCH.get(message.from_user.id):
                 break
-           
+            result = None
             if is_public_link:
                 try:
-                    if dest_chat != message.chat.id:
-                        await client.copy_message(
+                    if use_dump:
+                        await send_with_retry(lambda: client.copy_message(
                             chat_id=dest_chat,
                             from_chat_id=target,
                             message_id=msgid
-                        )
+                        ))
                     else:
-                        await client.copy_message(
+                        await send_with_retry(lambda: client.copy_message(
                             chat_id=message.chat.id,
                             from_chat_id=target,
                             message_id=msgid,
                             reply_to_message_id=message.id
-                        )
+                        ))
                     await db.add_traffic(message.from_user.id)
-                    await asyncio.sleep(1)
-                    continue
+                    result = "ok"
                 except Exception as e:
-                    if dest_chat != message.chat.id:
-                        logger.error(f"Copy to dump chat {dest_chat} failed: {e}")
-                        try:
-                            await client.copy_message(
-                                chat_id=message.chat.id,
-                                from_chat_id=target,
-                                message_id=msgid,
-                                reply_to_message_id=message.id
-                            )
-                            await db.add_traffic(message.from_user.id)
-                            await asyncio.sleep(1)
-                            continue
-                        except Exception:
-                            pass
-            user_data = await db.get_session(message.from_user.id)
-            if user_data is None:
-                await message.reply(
-                    "<b>🔒 Authentication Required</b>\n\n"
-                    "<i>Access to this content requires login.</i>\n"
-                    "<i>Use /login to securely authorize your account.</i>",
-                    parse_mode=enums.ParseMode.HTML
-                )
-                batch_temp.IS_BATCH[message.from_user.id] = True
-                return
-            try:
-                acc = Client(
-                    "saverestricted",
-                    session_string=user_data,
-                    api_hash=API_HASH,
-                    api_id=API_ID,
-                    in_memory=True,
-                    max_concurrent_transmissions=20  # Turbo: more parallel chunks for private-channel down/upload
-                )
-                await acc.connect()
-            except Exception as e:
-                batch_temp.IS_BATCH[message.from_user.id] = True
-                return await message.reply(f"<b>❌ Authentication Failed</b>\n\n<i>Your session may have expired. Please /logout and /login again.</i>\n<code>{e}</code>", parse_mode=enums.ParseMode.HTML)
-            await handle_restricted_content(client, acc, message, target, msgid, dest_chat)
-            try:
-                await acc.disconnect()
-            except Exception:
-                pass
+                    # Protected/restricted post -> fall through to the logged-in session path below.
+                    # (It still delivers to the SAME destination - never to a different chat.)
+                    logger.error(f"Direct copy failed for {target}/{msgid}: {e}")
+                    result = None
+            if result is None:
+                user_data = await db.get_session(message.from_user.id)
+                if user_data is None:
+                    await message.reply(
+                        "<b>🔒 Authentication Required</b>\n\n"
+                        "<i>Access to this content requires login.</i>\n"
+                        "<i>Use /login to securely authorize your account.</i>",
+                        parse_mode=enums.ParseMode.HTML
+                    )
+                    batch_temp.IS_BATCH[message.from_user.id] = True
+                    await update_progress("❌ Stopped (login required)", force=True)
+                    return
+                try:
+                    acc = Client(
+                        "saverestricted",
+                        session_string=user_data,
+                        api_hash=API_HASH,
+                        api_id=API_ID,
+                        in_memory=True,
+                        max_concurrent_transmissions=20  # Turbo: more parallel chunks for private-channel down/upload
+                    )
+                    await acc.connect()
+                except Exception as e:
+                    batch_temp.IS_BATCH[message.from_user.id] = True
+                    await update_progress("❌ Stopped (authentication failed)", force=True)
+                    return await message.reply(f"<b>❌ Authentication Failed</b>\n\n<i>Your session may have expired. Please /logout and /login again.</i>\n<code>{e}</code>", parse_mode=enums.ParseMode.HTML)
+                result = await handle_restricted_content(client, acc, message, target, msgid, dest_chat)
+                try:
+                    await acc.disconnect()
+                except Exception:
+                    pass
+            if result == "cancel":
+                break
+            if result == "ok":
+                stats["done"] += 1
+            elif result == "skip":
+                stats["skipped"] += 1
+            else:
+                stats["failed"] += 1
+            if result == "fatal":
+                fatal_stop = True
+                break
+            await update_progress()
             await asyncio.sleep(1)  # Turbo: shorter gap between consecutive saves
-        if dest_chat != message.chat.id and not batch_temp.IS_BATCH.get(message.from_user.id):
+        was_cancelled = bool(batch_temp.IS_BATCH.get(message.from_user.id))
+        if fatal_stop:
+            final_state = "❌ Stopped - dump chat is not writable"
             try:
                 await message.reply_text(
-                    f"<b>✅ Task Finished</b>\n<i>Files were forwarded to your dump chat:</i> <code>{dest_chat}</code>",
+                    "<b>❌ Task Stopped</b>\n\n"
+                    f"<i>The bot cannot post in your dump chat</i> <code>{dest_chat}</code>.\n"
+                    "<i>Make the bot ADMIN there with permission to post, then send the link again. "
+                    "Nothing was sent to this chat, so your files never get split between two places.</i>",
                     parse_mode=enums.ParseMode.HTML
                 )
             except Exception:
                 pass
+        elif was_cancelled:
+            final_state = "🛑 Cancelled"
+        else:
+            final_state = "✅ Task Finished"
+        await update_progress(final_state, force=True)
         batch_temp.IS_BATCH[message.from_user.id] = True
+# Returns one of: "ok" | "skip" | "fail" | "cancel" | "fatal"
+#   fatal = the dump chat cannot be written to (task must stop, no fallback to the bot chat)
 async def handle_restricted_content(client: Client, acc, message: Message, chat_target, msgid, dest_chat=None):
     if dest_chat is None:
         dest_chat = message.chat.id
+    use_dump = dest_chat != message.chat.id
     try:
         msg: Message = await acc.get_messages(chat_target, msgid)
     except Exception as e:
@@ -527,13 +636,13 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
                 )
             except Exception:
                 pass
-            return
+            return "fail"
     if msg.empty:
-        return
+        return "skip"
    
     msg_type = get_message_type(msg)
     if not msg_type:
-        return
+        return "skip"
     file_size = 0
     if msg_type == "Document": file_size = msg.document.file_size
     elif msg_type == "Video": file_size = msg.video.file_size
@@ -548,18 +657,14 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
                 reply_markup=btn,
                 parse_mode=enums.ParseMode.HTML
             )
-            return
+            return "skip"
     if msg_type == "Text":
         try:
-            await client.send_message(dest_chat, msg.text, entities=msg.entities, parse_mode=enums.ParseMode.HTML)
-            return
-        except:
-            if dest_chat != message.chat.id:
-                try:
-                    await client.send_message(message.chat.id, msg.text, entities=msg.entities, parse_mode=enums.ParseMode.HTML)
-                except:
-                    pass
-            return
+            await send_with_retry(lambda: client.send_message(dest_chat, msg.text, entities=msg.entities, parse_mode=enums.ParseMode.HTML))
+            return "ok"
+        except Exception as e:
+            logger.error(f"Text send to {dest_chat} failed: {e}")
+            return "fatal" if (use_dump and is_fatal_dest_error(e)) else "fail"
     await db.add_traffic(message.from_user.id)
     smsg = await client.send_message(message.chat.id, '<b>⬇️ Starting Download...</b>', reply_to_message_id=message.id, parse_mode=enums.ParseMode.HTML)
    
@@ -577,10 +682,17 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
        
         if os.path.exists(f'{message.id}downstatus.txt'): os.remove(f'{message.id}downstatus.txt')
     except Exception as e:
+        # remove the status file so the status task stops (it used to loop forever after a failed download)
+        if os.path.exists(f'{message.id}downstatus.txt'): os.remove(f'{message.id}downstatus.txt')
         if batch_temp.IS_BATCH.get(message.from_user.id) or "Cancelled" in str(e):
             if os.path.exists(temp_dir): shutil.rmtree(temp_dir)
-            return await smsg.edit("❌ **Task Cancelled**")
-        return await smsg.delete()
+            await smsg.edit("❌ **Task Cancelled**")
+            return "cancel"
+        logger.error(f"Download failed for {msgid}: {e}")
+        if os.path.exists(temp_dir): shutil.rmtree(temp_dir)
+        await smsg.delete()
+        return "fail"
+    result = "ok"
     try:
         asyncio.create_task(upstatus(client, f'{message.id}upstatus.txt', smsg, message.chat.id))
        
@@ -616,29 +728,28 @@ async def handle_restricted_content(client: Client, acc, message: Message, chat_
                 await client.send_audio(target_chat, file, thumb=ph_path, caption=final_caption, progress=progress, progress_args=[message, "up"])
             elif msg_type == "Photo":
                 await client.send_photo(target_chat, file, caption=final_caption)
-        try:
-            await _deliver(dest_chat)
-        except Exception as send_err:
-            # Dump chat send failed (e.g. bot can't post there) -> fall back to the user's chat
-            if dest_chat != message.chat.id and "Cancelled" not in str(send_err):
-                logger.error(f"Send to dump chat {dest_chat} failed: {send_err}")
-                try:
-                    await client.send_message(
-                        message.chat.id,
-                        f"<b>⚠️ Could not send to dump chat</b> <code>{dest_chat}</code>\n<code>{send_err}</code>\n<i>Sending here instead.</i>",
-                        parse_mode=enums.ParseMode.HTML
-                    )
-                except Exception:
-                    pass
-                await _deliver(message.chat.id)
-            else:
-                raise
+        # ALWAYS the same destination (no per-file fallback to the bot chat)
+        await send_with_retry(lambda: _deliver(dest_chat))
        
     except Exception as e:
-         await smsg.edit(f"Upload Failed: {e}")
+        logger.error(f"Upload to {dest_chat} failed: {e}")
+        if "Cancelled" in str(e):
+            result = "cancel"
+        elif use_dump and is_fatal_dest_error(e):
+            result = "fatal"
+        else:
+            result = "fail"
+        try:
+            await smsg.edit(f"Upload Failed: {e}")
+        except Exception:
+            pass
     if os.path.exists(f'{message.id}upstatus.txt'): os.remove(f'{message.id}upstatus.txt')
     if os.path.exists(temp_dir): shutil.rmtree(temp_dir)
-    await client.delete_messages(message.chat.id, [smsg.id])
+    try:
+        await client.delete_messages(message.chat.id, [smsg.id])
+    except Exception:
+        pass
+    return result
 @Client.on_callback_query()
 async def button_callbacks(client: Client, callback_query: CallbackQuery):
     data = callback_query.data
