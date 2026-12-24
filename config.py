@@ -34,7 +34,7 @@ OWNER_ID = int(os.environ.get("OWNER_ID", "8909902924"))
 # Database Configuration
 # ==============================
 
-DB_URI = os.environ.get("DB_URI", "mongodb+srv://powerofsensei618_db_user:LuRAYxYPsif5ndvK@cluster0.rizt0nu.mongodb.net/?appName=Cluster0")
+DB_URI = os.environ.get("DB_URI", "mongodb+srv://carrombro24_db_user:AZnHu0m7avHJYhCG@cluster0.nwpqhjf.mongodb.net/?appName=Cluster0")
 DB_NAME = os.environ.get("DB_NAME", "SaveRestricted2")
 
 
