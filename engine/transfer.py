@@ -10,6 +10,7 @@ MTProto still requires that export once per DC, for bot accounts too. FloodWaits
 raised to engine.flood instead of being swallowed, and the download resumes.
 """
 import asyncio
+import errno
 import inspect
 import os
 import time
@@ -28,6 +29,7 @@ logger = LOGGER(__name__)
 CHUNK = 1024 * 1024
 PARALLEL_CHUNKS = 4
 STALL_TIMEOUT = int(os.environ.get("STALL_TIMEOUT", "180"))
+_FILE_QUEUE = {}  # account -> lock
 
 
 class UseLibrary(Exception):
@@ -91,18 +93,13 @@ def _location(file_id):
                file_reference=file_id.file_reference, thumb_size=file_id.thumbnail_size)
 
 
-async def _chunk(session, key, location, offset, on_wait):
-    gate = (key, "getfile")
+async def _chunk(session, gate, location, offset, on_wait):
     errors = 0
     while True:
-        await flood.wait(gate, on_wait)
         try:
-            result = await session.invoke(
+            result = await gate.run(lambda: session.invoke(
                 raw.functions.upload.GetFile(location=location, offset=offset, limit=CHUNK),
-                sleep_threshold=0)
-        except speedlimit.FLOOD_ERRORS as e:
-            flood.block(gate, e)
-            continue
+                sleep_threshold=0), on_wait)
         except (OSError, asyncio.TimeoutError, TimeoutError):
             errors += 1
             if errors >= 5:
@@ -123,14 +120,23 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
     except Exception as e:
         raise UseLibrary(f"cannot decode file id: {e}")
     session = await _session(client, key, file_id.dc_id, on_wait)
+    gate = await speedlimit.gate_for(client, "download")
+    part = path + ".part"
+    # resume: chunks are written in order, so every complete chunk already on disk is valid
+    done = 0
+    if size and os.path.exists(part):
+        done = min(os.path.getsize(part), size - 1) // CHUNK * CHUNK
+    offset = done
+    pauses, started = gate.pauses, time.monotonic()
     pending = deque()
-    offset = done = 0
     try:
-        with open(path, "wb") as out:
+        with open(part, "r+b" if done else "wb") as out:
+            out.seek(done)
+            out.truncate()
             while True:
                 window = PARALLEL_CHUNKS if size else 1
                 while len(pending) < window and (not size or offset < size):
-                    pending.append(asyncio.create_task(_chunk(session, key, location, offset, on_wait)))
+                    pending.append(asyncio.create_task(_chunk(session, gate, location, offset, on_wait)))
                     offset += CHUNK
                 if not pending:
                     break
@@ -141,10 +147,10 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
                     await progress(done, size or done)
                 if len(data) < CHUNK:
                     break
-    except (UseLibrary, asyncio.CancelledError, flood.FloodTooLong):
+    except (UseLibrary, asyncio.CancelledError, speedlimit.FloodTooLong):
         raise
     except Exception:
-        # a broken / revoked DC session must not be reused by the next file
+        # a broken / revoked DC session must not be reused by the next attempt
         client._dc_sessions.pop(file_id.dc_id, None)
         await _stop(session)
         raise
@@ -154,6 +160,10 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
         await asyncio.gather(*pending, return_exceptions=True)
     if size and done < size:
         raise IOError(f"Incomplete download ({done} of {size} bytes)")
+    os.replace(part, path)
+    if gate.pauses > pauses:
+        logger.info(f"Downloaded {done} bytes in {time.monotonic() - started:.0f}s "
+                    f"with {gate.pauses - pauses} rate-limit pause(s)")
 
 
 async def with_stall_timeout(factory, stall=STALL_TIMEOUT):
@@ -192,13 +202,27 @@ async def download(client, key, file_id_str, path, size=0, report=None, on_wait=
         if report:
             await report(current, total)
 
-    try:
-        # no outer stall timer here: every chunk request has its own timeout,
-        # and a long FloodWait pause must not be mistaken for a stall
-        await _direct(client, key, file_id_str, path, size, progress, on_wait)
-        return path
-    except UseLibrary as e:
-        logger.info(f"Using library downloader: {e}")
+    # one file at a time per account (the same login may be used by two bot users)
+    account = (await speedlimit.gate_for(client, "download")).name
+    async with _FILE_QUEUE.setdefault(account, asyncio.Lock()):
+        try:
+            # no outer stall timer here: every chunk request has its own timeout,
+            # and a long rate-limit pause must not be mistaken for a stall
+            for attempt in range(1, 4):
+                try:
+                    await _direct(client, key, file_id_str, path, size, progress, on_wait)
+                    return path
+                except OSError as e:
+                    if attempt == 3 or e.errno == errno.ENOSPC:
+                        raise
+                    logger.warning(f"Download interrupted ({e}); resuming")
+                except asyncio.TimeoutError:
+                    if attempt == 3:
+                        raise
+                    logger.warning("Download timed out; resuming")
+                await asyncio.sleep(attempt * 3)
+        except UseLibrary as e:
+            logger.info(f"Using library downloader: {e}")
 
     async def library():
         runner = await with_stall_timeout(

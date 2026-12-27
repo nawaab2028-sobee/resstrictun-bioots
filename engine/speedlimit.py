@@ -1,35 +1,129 @@
 """
-Telegram's transfer speed limits, handled where the requests are made.
+One rate-limit gate per Telegram account, for every file transfer request.
 
-FLOOD_PREMIUM_WAIT_X is NOT a subclass of FloodWait. Telegram sends it to accounts
-without Premium during upload AND download, and expects the same request to be
-repeated after X seconds. Pyrogram's upload workers only log such an error and drop
-that part of the file, so it has to be handled inside Session.invoke.
+Telegram answers upload.getFile / upload.saveFilePart with FLOOD_WAIT_X or
+FLOOD_PREMIUM_WAIT_X (speed limit for accounts without Premium). The limit is applied
+by Telegram's servers and cannot be removed; this module only makes the bot obey it:
 
-Importing this module patches Session.invoke once, for file transfer requests only.
+  * all workers using the same account wait on the same deadline (Telegram's value);
+  * after a limit only ONE request is in flight, so workers do not hit it together;
+    parallelism comes back gradually while requests keep succeeding;
+  * one log line per pause, not one per worker.
+
+Importing this module patches Session.invoke once (for Pyrogram's own upload and
+download workers).
 """
 import asyncio
 import os
 import time
 
-import pyrogram.errors
 from pyrogram.session import Session
 
 from logger import LOGGER
 
 logger = LOGGER(__name__)
 
-FLOOD_ERRORS = tuple(
-    cls for cls in (getattr(pyrogram.errors, name, None) for name in ("FloodWait", "FloodPremiumWait")) if cls
-)
-TRANSFER_REQUESTS = {"SaveFilePart", "SaveBigFilePart", "GetFile"}
-MAX_TRANSFER_WAIT = int(os.environ.get("MAX_TRANSFER_WAIT", "900"))
-_PAUSED_UNTIL = {}  # account -> monotonic deadline, shared by all its parallel workers
+VERSION = "v3"
+MAX_FLOOD_WAIT = int(os.environ.get("MAX_FLOOD_WAIT", "3600"))  # longer than this -> stop the task
+QUIET_SECONDS = 60      # shorter pauses are waited out without telling the user
+MAX_PARALLEL = 4        # requests in flight per account and direction
+RECOVER_AFTER = 32      # successful requests before one more parallel request is allowed
+MARGIN = 0.5            # added to Telegram's wait, only to absorb clock jitter
+
+_KINDS = {"GetFile": "download", "SaveFilePart": "upload", "SaveBigFilePart": "upload"}
+_GATES = {}
+
+
+class FloodTooLong(Exception):
+    def __init__(self, seconds):
+        super().__init__(f"Telegram asked to wait {seconds} seconds")
+        self.seconds = seconds
+
+
+def is_flood(error):
+    # by name: FloodPremiumWait is not a subclass of FloodWait
+    return type(error).__name__ in ("FloodWait", "FloodPremiumWait")
+
+
+class Gate:
+    def __init__(self, account, kind):
+        self.name = f"account={account} {kind}"
+        self.until = 0.0
+        self.window = MAX_PARALLEL
+        self.active = 0
+        self.streak = 0
+        self.pauses = 0
+        self.freed = asyncio.Event()
+
+    async def _enter(self, on_wait):
+        while True:
+            left = self.until - time.monotonic()
+            if left > 0:
+                if left > MAX_FLOOD_WAIT:
+                    raise FloodTooLong(int(left))
+                if on_wait and left > QUIET_SECONDS:
+                    try:
+                        await on_wait(int(left) + 1)
+                    except Exception:
+                        pass
+                await asyncio.sleep(min(left, 10))
+            elif self.active >= self.window:
+                self.freed.clear()
+                await self.freed.wait()
+            else:
+                self.active += 1
+                return
+
+    def _limited(self, error):
+        seconds = int(getattr(error, "value", 5) or 5)
+        now = time.monotonic()
+        new_pause = now >= self.until  # later answers from the same burst stay silent
+        self.until = max(self.until, now + seconds + MARGIN)
+        self.window, self.streak = 1, 0
+        if new_pause:
+            self.pauses += 1
+            logger.warning(f"{type(error).__name__} {seconds}s ({self.name}); all requests paused")
+        if seconds > MAX_FLOOD_WAIT:
+            raise FloodTooLong(seconds)
+
+    async def run(self, factory, on_wait=None):
+        """factory() -> a fresh coroutine; repeated after the wait Telegram asked for."""
+        while True:
+            await self._enter(on_wait)
+            try:
+                result = await factory()
+            except Exception as e:
+                if not is_flood(e):
+                    raise
+                self._limited(e)
+                continue
+            finally:
+                self.active -= 1
+                self.freed.set()
+            self.streak += 1
+            if self.window < MAX_PARALLEL and self.streak >= RECOVER_AFTER:
+                self.window, self.streak = self.window + 1, 0
+            return result
+
+
+async def gate_for(client, kind):
+    """Keyed by the Telegram account id, so the same login is coordinated everywhere."""
+    account = getattr(client, "_account_id", None)
+    if account is None:
+        try:
+            account = await client.storage.user_id()
+        except Exception:
+            account = None
+        account = account or f"obj{id(client)}"
+        client._account_id = account
+    if (account, kind) not in _GATES:
+        _GATES[(account, kind)] = Gate(account, kind)
+    return _GATES[(account, kind)]
 
 
 def latest_pause_end():
     """So that the stall watchdog does not mistake a rate-limit pause for a dead transfer."""
-    return max(_PAUSED_UNTIL.values(), default=0)
+    return max((gate.until for gate in _GATES.values()), default=0)
 
 
 def _install():
@@ -38,25 +132,17 @@ def _install():
         return
 
     async def invoke(self, query, *args, **kwargs):
-        # sleep_threshold=0 means the caller (engine.transfer) does its own waiting
-        if type(query).__name__ not in TRANSFER_REQUESTS or kwargs.get("sleep_threshold") == 0:
+        kind = _KINDS.get(type(query).__name__)
+        # sleep_threshold=0 means the caller (engine.transfer) already uses a gate
+        if kind is None or kwargs.get("sleep_threshold") == 0:
             return await original(self, query, *args, **kwargs)
-        account = id(getattr(self, "client", self))
-        while True:
-            left = _PAUSED_UNTIL.get(account, 0) - time.monotonic()
-            if left > 0:
-                await asyncio.sleep(left)
-            try:
-                return await original(self, query, *args, **kwargs)
-            except FLOOD_ERRORS as e:
-                seconds = int(getattr(e, "value", 5) or 5) + 1
-                if seconds > MAX_TRANSFER_WAIT:
-                    raise
-                _PAUSED_UNTIL[account] = max(_PAUSED_UNTIL.get(account, 0), time.monotonic() + seconds)
-                logger.info(f"Telegram speed limit on {type(query).__name__}: retrying in {seconds}s")
+        gate = await gate_for(getattr(self, "client", self), kind)
+        kwargs["sleep_threshold"] = 0  # make Pyrogram raise, so the gate sees every limit
+        return await gate.run(lambda: original(self, query, *args, **kwargs))
 
     invoke._speed_limit_safe = True
     Session.invoke = invoke
+    logger.info(f"Transfer engine {VERSION} active (FloodWait + FloodPremiumWait handled)")
 
 
 _install()
