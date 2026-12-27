@@ -454,6 +454,7 @@ class Batch:
         self.bot_allowed = False
         self.smsg = None
         self.error = None  # (text, stop_task) of the latest failure
+        self.custom_thumb = None  # downloaded once per task
 
     def fail(self, e, where):
         text, stop = errors.explain(e)
@@ -761,14 +762,18 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
                 media = getattr(msg, msg_type.lower())
 
         ph_path = None
-        thumb_id = await db.get_thumbnail(batch.user_id)
-        if thumb_id:
-            try:
-                ph_path = await transfer.download(client, "bot", thumb_id, f"{temp_dir}/custom_thumb.jpg")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.error(f"Failed to download custom thumb: {e}")
+        if batch.custom_thumb and os.path.exists(batch.custom_thumb):
+            ph_path = batch.custom_thumb
+        else:
+            thumb_id = await db.get_thumbnail(batch.user_id)
+            if thumb_id:
+                try:
+                    ph_path = batch.custom_thumb = await transfer.download(
+                        client, "bot", thumb_id, f"downloads/{message.id}/custom_thumb.jpg")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"Failed to download custom thumb: {e}")
         if not ph_path and msg_type in ("Video", "Document") and getattr(media, "thumbs", None):
             try:
                 ph_path = await transfer.download(account, key, media.thumbs[0].file_id, f"{temp_dir}/thumb.jpg")
