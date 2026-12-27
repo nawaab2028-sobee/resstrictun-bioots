@@ -86,6 +86,12 @@ class Bot(Client):
             logger.error(f"DB stats failed: {e}")
             user_count = "Unknown"
 
+        # Copy existing premium/auth users into the durable store
+        try:
+            await db.premium.migrate()
+        except Exception as e:
+            logger.error(f"Premium migration failed (will retry per user): {e}")
+
         # 4. Startup notification
         now = datetime.datetime.now(IST)
         startup_text = (
@@ -112,6 +118,13 @@ class Bot(Client):
             logger.warning(f"Force-sub background start failed: {e}")
 
     async def stop(self, *args):
+        try:
+            from engine import clients, jobs, transfer
+            await jobs.cancel_all()
+            await clients.close_all()
+            await transfer.close_sessions(self)
+        except Exception as e:
+            logger.warning(f"Engine cleanup failed: {e}")
         try:
             await self.send_message(LOG_CHANNEL, "<b><i>❌ Bot is going Offline</i></b>")
         except:
