@@ -32,6 +32,8 @@ def explain(error):
     name = type(error).__name__
     if name in _KNOWN:
         return _KNOWN[name]
+    if name in ("FloodWait", "FloodPremiumWait"):
+        return ("Telegram is limiting the transfer speed. Send the link again after a few minutes.", True)
     if name == "FloodTooLong":
         minutes = error.seconds // 60 + 1
         return (f"Telegram has rate-limited this account. Try again in about {minutes} minute(s).", True)

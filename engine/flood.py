@@ -8,14 +8,14 @@ import asyncio
 import os
 import time
 
-from pyrogram.errors import FloodWait
-
+from engine.speedlimit import FLOOD_ERRORS
 from logger import LOGGER
 
 logger = LOGGER(__name__)
 
 MAX_FLOOD_WAIT = int(os.environ.get("MAX_FLOOD_WAIT", "3600"))  # longer than this -> stop the task
 _UNTIL = {}
+QUIET_SECONDS = 60  # shorter pauses are waited out without telling the user
 
 
 class FloodTooLong(Exception):
@@ -41,7 +41,7 @@ async def wait(key, on_wait=None):
             return
         if left > MAX_FLOOD_WAIT:
             raise FloodTooLong(int(left))
-        if on_wait:
+        if on_wait and left > QUIET_SECONDS:
             try:
                 await on_wait(int(left) + 1)
             except Exception:
@@ -55,5 +55,5 @@ async def run(key, factory, on_wait=None):
         await wait(key, on_wait)
         try:
             return await factory()
-        except FloodWait as e:
+        except FLOOD_ERRORS as e:
             block(key, e)

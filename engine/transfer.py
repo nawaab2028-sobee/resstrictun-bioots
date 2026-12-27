@@ -16,11 +16,11 @@ import time
 from collections import deque
 
 from pyrogram import raw
-from pyrogram.errors import AuthBytesInvalid, FloodWait
+from pyrogram.errors import AuthBytesInvalid
 from pyrogram.file_id import FileId, FileType
 from pyrogram.session import Auth, Session
 
-from engine import flood
+from engine import flood, speedlimit
 from logger import LOGGER
 
 logger = LOGGER(__name__)
@@ -100,7 +100,7 @@ async def _chunk(session, key, location, offset, on_wait):
             result = await session.invoke(
                 raw.functions.upload.GetFile(location=location, offset=offset, limit=CHUNK),
                 sleep_threshold=0)
-        except FloodWait as e:
+        except speedlimit.FLOOD_ERRORS as e:
             flood.block(gate, e)
             continue
         except (OSError, asyncio.TimeoutError, TimeoutError):
@@ -173,7 +173,7 @@ async def with_stall_timeout(factory, stall=STALL_TIMEOUT):
         try:
             while not task.done():
                 await asyncio.wait([task], timeout=5)
-                if not task.done() and time.monotonic() - last[0] > stall:
+                if not task.done() and time.monotonic() - max(last[0], speedlimit.latest_pause_end()) > stall:
                     raise asyncio.TimeoutError(f"no progress for {stall}s")
             return task.result()
         finally:
