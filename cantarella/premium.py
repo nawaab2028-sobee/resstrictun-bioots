@@ -6,6 +6,7 @@ from pyrogram.types import (
     InlineKeyboardButton
 )
 from database.db import db
+from database.premium_store import is_active
 from config import OWNER_ID
 from datetime import date, datetime, timedelta, timezone, time as dtime
 from logger import LOGGER
@@ -52,30 +53,26 @@ def _fmt_left(delta):
     return f"{days}d {hours}h {minutes}m"
 
 
-def _active_grants(user_id, user_data):
+def _active_grants(user_id, record):
     """
-    Returns (grants, expired_premium_dt).
-    grants = list of dicts {label, start_dt, end_dt} for every ACTIVE unlimited-access grant
-    (owner, premium, owner-granted auth). end_dt None = permanent.
+    record = the durable grant record (database/premium_store.py).
+    Returns (grants, expired_premium_dt); end None = permanent.
     """
-    now = datetime.now(IST)
+    def ist(value):
+        return value.replace(tzinfo=timezone.utc).astimezone(IST) if value else None
+
     grants = []
     expired_premium = None
 
     if user_id == OWNER_ID:
         grants.append({"label": "Owner", "start": None, "end": None})
 
-    if user_data.get("is_auth"):
-        end = _to_ist(user_data.get("auth_expiry"))
-        if user_data.get("auth_expiry") is None or (end and end > now):
-            grants.append({"label": "Premium", "start": _to_ist(user_data.get("auth_start")), "end": end})
-
-    if user_data.get("is_premium"):
-        end = _to_ist(user_data.get("premium_expiry"))
-        if user_data.get("premium_expiry") in (None, "") or (end and end > now):
-            grants.append({"label": "Premium", "start": _to_ist(user_data.get("premium_start")), "end": end})
-        elif end:
-            expired_premium = end
+    for kind in ("auth", "premium"):
+        grant = record.get(kind)
+        if is_active(grant):
+            grants.append({"label": "Premium", "start": ist(grant.get("started_at")), "end": ist(grant.get("expires_at"))})
+        elif kind == "premium" and grant and grant.get("active") and grant.get("expires_at"):
+            expired_premium = ist(grant["expires_at"])
 
     return grants, expired_premium
 
@@ -102,7 +99,7 @@ async def my_plan(client: Client, message: Message, user=None):
     total_saves = user_data.get('total_saves', 0)
 
     # 3. Generate Status Text (owner / premium / owner-granted auth all count as Premium)
-    grants, expired_premium = _active_grants(user_id, user_data)
+    grants, expired_premium = _active_grants(user_id, await db.premium.get(user_id))
 
     if grants:
         # show the grant that lasts the longest (permanent beats everything)
@@ -227,11 +224,13 @@ async def add_premium_admin(client: Client, message: Message):
         user_id = int(message.command[1])
         days = int(message.command[2])
 
+        if days < 0:
+            raise ValueError
         if days == 0:
             expiry_date = None
             duration_text = "Permanent"
         else:
-            expiry_date = (date.today() + timedelta(days=days)).isoformat()
+            expiry_date = (datetime.now(IST).date() + timedelta(days=days)).isoformat()
             duration_text = f"{days} days (until {_fmt_ist(_to_ist(expiry_date))})"
 
         # Update DB
@@ -285,14 +284,16 @@ async def add_auth_cmd(client: Client, message: Message):
         if not await db.is_user_exist(user_id):
             await db.add_user(user_id, str(user_id))
 
-        expiry_dt = datetime.now() + timedelta(days=days)
+        if days < 0:
+            raise ValueError
+        expiry_dt = datetime.now() + timedelta(days=days) if days else None
         await db.add_auth(user_id, expiry_dt)
 
         await message.reply_text(
             f"<b>✅ Auth Access Granted</b>\n\n"
             f"<b>User ID:</b> <code>{user_id}</code>\n"
-            f"<b>Duration:</b> {days} day(s)\n"
-            f"<b>Expires:</b> <code>{_fmt_ist(_to_ist(expiry_dt))}</code>",
+            f"<b>Duration:</b> {f'{days} day(s)' if days else 'Permanent'}\n"
+            f"<b>Expires:</b> <code>{_fmt_ist(_to_ist(expiry_dt)) if expiry_dt else 'Never'}</code>",
             parse_mode=enums.ParseMode.HTML
         )
     except ValueError:

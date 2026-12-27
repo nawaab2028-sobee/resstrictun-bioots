@@ -35,7 +35,7 @@ async def broadcast_messages(user_id, message):
         await db.delete_user(int(user_id))
         return False, "Blocked"
     except PeerIdInvalid:
-        await db.delete_user(int(user_id))
+        # Not proof the user is gone (e.g. another bot sharing this database) -> keep the data
         return False, "Error"
     except Exception as e:
         logger.error(f"[!] Broadcast error for {user_id}: {e}")

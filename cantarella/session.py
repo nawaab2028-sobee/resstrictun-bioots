@@ -15,6 +15,7 @@ from pyrogram.errors import (
 from pyrogram import enums
 from config import API_ID, API_HASH
 from database.db import db
+from engine import clients, jobs
 
 LOGIN_STATE = {}
 cancel_keyboard = ReplyKeyboardMarkup(
@@ -80,6 +81,9 @@ async def logout(client: Client, message: Message):
     if user_id in LOGIN_STATE:
         del LOGIN_STATE[user_id]
    
+    # stop any task using this login and close its connection
+    await jobs.cancel(user_id)
+    await clients.drop(user_id)
     await db.set_session(user_id, session=None)
     await message.reply(
         "<b>🚪 Logout Successful! 👋</b>\n\n"
