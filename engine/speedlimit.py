@@ -6,8 +6,9 @@ FLOOD_PREMIUM_WAIT_X (speed limit for accounts without Premium). The limit is ap
 by Telegram's servers and cannot be removed; this module only makes the bot obey it:
 
   * all workers using the same account wait on the same deadline (Telegram's value);
-  * after a limit only ONE request is in flight, so workers do not hit it together;
-    parallelism comes back gradually while requests keep succeeding;
+  * after a FloodWait only ONE request is in flight, so workers do not hit it together;
+    parallelism comes back gradually while requests keep succeeding
+    (a download FloodPremiumWait is waited out in full, without reducing parallelism);
   * one log line per pause, not one per worker.
 
 Importing this module patches Session.invoke once (for Pyrogram's own upload and
@@ -23,7 +24,7 @@ from logger import LOGGER
 
 logger = LOGGER(__name__)
 
-VERSION = "v4-turbo"
+VERSION = "v5"
 MAX_FLOOD_WAIT = int(os.environ.get("MAX_FLOOD_WAIT", "3600"))  # longer than this -> stop the task
 QUIET_SECONDS = 60      # shorter pauses are waited out without telling the user
 MAX_PARALLEL = 4        # upload requests in flight per account
@@ -51,6 +52,7 @@ def is_flood(error):
 class Gate:
     def __init__(self, account, kind):
         self.name = f"account={account} {kind}"
+        self.kind = kind
         self.until = 0.0
         self.limit = DOWNLOAD_PARALLEL if kind == "download" else MAX_PARALLEL
         self.recover_after = DOWNLOAD_RECOVER_AFTER if kind == "download" else RECOVER_AFTER
@@ -58,6 +60,7 @@ class Gate:
         self.active = 0
         self.streak = 0
         self.pauses = 0
+        self.paused_seconds = 0.0
         self.freed = asyncio.Event()
 
     async def _enter(self, on_wait):
@@ -83,8 +86,14 @@ class Gate:
         seconds = int(getattr(error, "value", 5) or 5)
         now = time.monotonic()
         new_pause = now >= self.until  # later answers from the same burst stay silent
-        self.until = max(self.until, now + seconds + MARGIN)
-        self.window, self.streak = 1, 0
+        until = max(self.until, now + seconds + MARGIN)
+        self.paused_seconds += until - max(self.until, now)
+        self.until = until
+        self.streak = 0
+        # FloodPremiumWait on a download is a speed quota: wait the full time, then carry on with
+        # the same parallelism. Dropping to one request only wasted the time between two pauses.
+        if not (self.kind == "download" and type(error).__name__ == "FloodPremiumWait"):
+            self.window = 1
         if new_pause:
             self.pauses += 1
             logger.warning(f"{type(error).__name__} {seconds}s ({self.name}); all requests paused")

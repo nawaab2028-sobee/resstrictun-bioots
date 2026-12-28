@@ -18,23 +18,21 @@ import errno
 import inspect
 import os
 import time
-from collections import deque
 
 from pyrogram import raw
 from pyrogram.errors import AuthBytesInvalid
 from pyrogram.file_id import FileId, FileType
 from pyrogram.session import Auth, Session
 
-from engine import flood, speedlimit
+from engine import downloader, flood, speedlimit
 from logger import LOGGER
 
 logger = LOGGER(__name__)
 
-CHUNK = 1024 * 1024
+CHUNK = downloader.CHUNK
 # connections per data centre for one big file (env TURBO_CONNECTIONS)
 CONNECTIONS = max(1, min(8, int(os.environ.get("TURBO_CONNECTIONS", "4"))))
 TURBO_MIN_SIZE = 10 * 1024 * 1024  # smaller files do not need extra connections
-READ_AHEAD = 4  # chunks requested beyond the in-flight limit, so one slow chunk does not stall the rest
 STALL_TIMEOUT = int(os.environ.get("STALL_TIMEOUT", "180"))
 _FILE_QUEUE = {}  # account -> lock
 
@@ -159,53 +157,46 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
     count = CONNECTIONS if size >= TURBO_MIN_SIZE else 1
     sessions = await _sessions(client, key, file_id.dc_id, count, on_wait)
     gate = await speedlimit.gate_for(client, "download")
-    part = path + ".part"
-    # resume: chunks are written in order, so every complete chunk already on disk is valid
-    done = 0
-    if size and os.path.exists(part):
-        done = min(os.path.getsize(part), size - 1) // CHUNK * CHUNK
-    offset = resumed = done
-    pauses, started = gate.pauses, time.monotonic()
-    pending = deque()
+    pauses, paused, started = gate.pauses, gate.paused_seconds, time.monotonic()
     try:
-        with open(part, "r+b" if done else "wb") as out:
-            out.seek(done)
-            out.truncate()
-            while True:
-                window = speedlimit.DOWNLOAD_PARALLEL + READ_AHEAD if size else 1
-                while len(pending) < window and (not size or offset < size):
-                    session = sessions[offset // CHUNK % len(sessions)]  # spread over the connections
-                    pending.append(asyncio.create_task(_chunk(session, gate, location, offset, on_wait)))
-                    offset += CHUNK
-                if not pending:
-                    break
-                data = await pending.popleft()
-                out.write(data)
-                done += len(data)
-                if progress:
-                    await progress(done, size or done)
-                if len(data) < CHUNK:
-                    break
+        if size:
+            moved = await downloader.fetch_to_file(
+                lambda n, offset: _chunk(sessions[n % len(sessions)], gate, location, offset, on_wait),
+                path, size, (file_id.media_id, size), speedlimit.DOWNLOAD_PARALLEL, progress)
+        else:
+            moved = await _sequential(sessions[0], gate, location, path, progress, on_wait)
     except (UseLibrary, asyncio.CancelledError, speedlimit.FloodTooLong):
         raise
     except Exception:
         # a broken / revoked DC session must not be reused by the next attempt
-        for task in pending:
-            task.cancel()
         await _drop_dc(client, file_id.dc_id)
         raise
-    finally:
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-    if size and done < size:
-        raise IOError(f"Incomplete download ({done} of {size} bytes)")
-    os.replace(part, path)
     if size >= TURBO_MIN_SIZE:
         took = max(time.monotonic() - started, 0.001)
-        logger.info(f"Downloaded {(done - resumed) / 1048576:.0f} MB in {took:.0f}s = "
-                    f"{(done - resumed) / 1048576 / took:.1f} MB/s ({len(sessions)} connections, "
-                    f"DC{file_id.dc_id}, {gate.pauses - pauses} rate-limit pause(s))")
+        waited = min(gate.paused_seconds - paused, took)
+        who = "bot" if key == "bot" else f"user login, Premium={getattr(client, '_is_premium', None)}"
+        logger.info(
+            f"Downloaded {moved / 1048576:.0f} MB in {took:.0f}s = {moved / 1048576 / took:.1f} MB/s | "
+            f"via {who} | {len(sessions)} connections, DC{file_id.dc_id} | "
+            f"Telegram speed limit: {gate.pauses - pauses} pause(s), {waited:.0f}s waiting, "
+            f"{moved / 1048576 / max(took - waited, 0.001):.1f} MB/s while not paused")
+
+
+async def _sequential(session, gate, location, path, progress, on_wait):
+    """Only for files whose size Telegram did not tell us."""
+    part = path + ".part"
+    done = 0
+    with open(part, "wb") as out:
+        while True:
+            data = await _chunk(session, gate, location, done, on_wait)
+            out.write(data)
+            done += len(data)
+            if progress:
+                await progress(done, done)
+            if len(data) < CHUNK:
+                break
+    os.replace(part, path)
+    return done
 
 
 async def with_stall_timeout(factory, stall=STALL_TIMEOUT):

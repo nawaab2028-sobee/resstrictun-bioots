@@ -39,6 +39,14 @@ async def acquire(user_id, session_string):
             except BaseException:
                 await _close(client)
                 raise
+            try:  # Premium accounts are not speed limited: remember which kind this is
+                me = await asyncio.wait_for(client.get_me(), 20)
+                client._is_premium = bool(getattr(me, "is_premium", False))
+            except asyncio.CancelledError:
+                await _close(client)
+                raise
+            except Exception as e:
+                logger.warning(f"Could not read the account type of {user_id}: {e}")
             entry = _POOL[user_id] = {"client": client, "session": session_string, "busy": False}
         entry["used"] = time.monotonic()
         entry["busy"] = True
