@@ -1,6 +1,7 @@
 # --- Telegram & Bot Frameworks ---
-pyrofork==2.3.45
+pyrofork==2.3.69
 TgCrypto
+Pillow
 
 # --- Asynchronous & Networking ---
 aiohttp==3.9.5
