@@ -23,11 +23,14 @@ from logger import LOGGER
 
 logger = LOGGER(__name__)
 
-VERSION = "v3"
+VERSION = "v4-turbo"
 MAX_FLOOD_WAIT = int(os.environ.get("MAX_FLOOD_WAIT", "3600"))  # longer than this -> stop the task
 QUIET_SECONDS = 60      # shorter pauses are waited out without telling the user
-MAX_PARALLEL = 4        # requests in flight per account and direction
+MAX_PARALLEL = 4        # upload requests in flight per account
+# turbo download: chunk requests in flight per account (env TURBO_PARALLEL)
+DOWNLOAD_PARALLEL = max(1, min(32, int(os.environ.get("TURBO_PARALLEL", "12"))))
 RECOVER_AFTER = 32      # successful requests before one more parallel request is allowed
+DOWNLOAD_RECOVER_AFTER = 8  # downloads climb back to turbo speed sooner after a pause
 MARGIN = 0.5            # added to Telegram's wait, only to absorb clock jitter
 
 _KINDS = {"GetFile": "download", "SaveFilePart": "upload", "SaveBigFilePart": "upload"}
@@ -49,7 +52,9 @@ class Gate:
     def __init__(self, account, kind):
         self.name = f"account={account} {kind}"
         self.until = 0.0
-        self.window = MAX_PARALLEL
+        self.limit = DOWNLOAD_PARALLEL if kind == "download" else MAX_PARALLEL
+        self.recover_after = DOWNLOAD_RECOVER_AFTER if kind == "download" else RECOVER_AFTER
+        self.window = self.limit
         self.active = 0
         self.streak = 0
         self.pauses = 0
@@ -101,7 +106,7 @@ class Gate:
                 self.active -= 1
                 self.freed.set()
             self.streak += 1
-            if self.window < MAX_PARALLEL and self.streak >= RECOVER_AFTER:
+            if self.window < self.limit and self.streak >= self.recover_after:
                 self.window, self.streak = self.window + 1, 0
             return result
 

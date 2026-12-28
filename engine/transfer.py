@@ -1,10 +1,14 @@
 """
-File downloader with reusable media sessions.
+Turbo file downloader: several reusable media connections per DC, parallel chunks.
+
+Speed: one connection caps the throughput, so big files are fetched over
+TURBO_CONNECTIONS connections at once. They share one auth key, so no extra
+auth export is needed. Telegram's own server-side limits still apply.
 
 Root cause of "FLOOD_WAIT ... auth.ExportAuthorization": a file stored on another
 Telegram data centre needs the login to be exported to that DC. The old code made a
 new client for every message, so it asked for that export again and again (and once
-more for each thumbnail). Here every account keeps ONE authorised session per DC.
+more for each thumbnail). Here every account keeps ONE authorised key per DC.
 
 MTProto still requires that export once per DC, for bot accounts too. FloodWaits are
 raised to engine.flood instead of being swallowed, and the download resumes.
@@ -27,7 +31,10 @@ from logger import LOGGER
 logger = LOGGER(__name__)
 
 CHUNK = 1024 * 1024
-PARALLEL_CHUNKS = 4
+# connections per data centre for one big file (env TURBO_CONNECTIONS)
+CONNECTIONS = max(1, min(8, int(os.environ.get("TURBO_CONNECTIONS", "4"))))
+TURBO_MIN_SIZE = 10 * 1024 * 1024  # smaller files do not need extra connections
+READ_AHEAD = 4  # chunks requested beyond the in-flight limit, so one slow chunk does not stall the rest
 STALL_TIMEOUT = int(os.environ.get("STALL_TIMEOUT", "180"))
 _FILE_QUEUE = {}  # account -> lock
 
@@ -36,39 +43,64 @@ class UseLibrary(Exception):
     """This file / library version needs Pyrogram's own downloader."""
 
 
-async def _session(client, key, dc_id, on_wait):
+async def _open_session(client, dc_id, auth_key, test):
+    try:
+        return Session(client, dc_id, auth_key, test, is_media=True)
+    except (TypeError, AttributeError) as e:
+        raise UseLibrary(f"session API differs: {e}")
+
+
+async def _first_session(client, key, dc_id, on_wait):
+    """Creates the authorised key for this DC (exporting the login once if needed)."""
+    gate = (key, f"auth-dc{dc_id}")
+    await flood.wait(gate, on_wait)
+    try:
+        test = await client.storage.test_mode()
+        foreign = dc_id != await client.storage.dc_id()
+        auth_key = (await Auth(client, dc_id, test).create()) if foreign else (await client.storage.auth_key())
+    except (TypeError, AttributeError) as e:
+        raise UseLibrary(f"session API differs: {e}")
+    session = await _open_session(client, dc_id, auth_key, test)
+    try:
+        await session.start()
+        if foreign:
+            for attempt in range(3):
+                exported = await flood.run(gate, lambda: client.invoke(
+                    raw.functions.auth.ExportAuthorization(dc_id=dc_id), sleep_threshold=0), on_wait)
+                try:
+                    await session.invoke(raw.functions.auth.ImportAuthorization(
+                        id=exported.id, bytes=exported.bytes))
+                    break
+                except AuthBytesInvalid:
+                    if attempt == 2:
+                        raise
+    except BaseException:
+        await _stop(session)
+        raise
+    return {"auth_key": auth_key, "test": test, "sessions": [session]}
+
+
+async def _sessions(client, key, dc_id, count, on_wait):
+    """Returns up to `count` connections to this DC, all using the same authorised key."""
     if not hasattr(client, "_dc_sessions"):
         client._dc_sessions, client._dc_lock = {}, asyncio.Lock()
     async with client._dc_lock:
-        if dc_id in client._dc_sessions:
-            return client._dc_sessions[dc_id]
-        gate = (key, f"auth-dc{dc_id}")
-        await flood.wait(gate, on_wait)
-        try:
-            test = await client.storage.test_mode()
-            foreign = dc_id != await client.storage.dc_id()
-            auth_key = (await Auth(client, dc_id, test).create()) if foreign else (await client.storage.auth_key())
-            session = Session(client, dc_id, auth_key, test, is_media=True)
-        except (TypeError, AttributeError) as e:
-            raise UseLibrary(f"session API differs: {e}")
-        try:
-            await session.start()
-            if foreign:
-                for attempt in range(3):
-                    exported = await flood.run(gate, lambda: client.invoke(
-                        raw.functions.auth.ExportAuthorization(dc_id=dc_id), sleep_threshold=0), on_wait)
-                    try:
-                        await session.invoke(raw.functions.auth.ImportAuthorization(
-                            id=exported.id, bytes=exported.bytes))
-                        break
-                    except AuthBytesInvalid:
-                        if attempt == 2:
-                            raise
-        except BaseException:
-            await _stop(session)
-            raise
-        client._dc_sessions[dc_id] = session
-        return session
+        pool = client._dc_sessions.get(dc_id)
+        if pool is None:
+            pool = client._dc_sessions[dc_id] = await _first_session(client, key, dc_id, on_wait)
+        while len(pool["sessions"]) < count:
+            session = await _open_session(client, dc_id, pool["auth_key"], pool["test"])
+            try:
+                await session.start()
+            except asyncio.CancelledError:
+                await _stop(session)
+                raise
+            except Exception as e:
+                await _stop(session)
+                logger.warning(f"Extra connection to DC{dc_id} failed ({e}); using {len(pool['sessions'])}")
+                break
+            pool["sessions"].append(session)
+        return pool["sessions"][:count]
 
 
 async def _stop(session):
@@ -78,10 +110,15 @@ async def _stop(session):
         pass
 
 
+async def _drop_dc(client, dc_id):
+    pool = getattr(client, "_dc_sessions", {}).pop(dc_id, None)
+    if pool:
+        await asyncio.gather(*(_stop(s) for s in pool["sessions"]))
+
+
 async def close_sessions(client):
-    sessions = getattr(client, "_dc_sessions", {})
-    while sessions:
-        await _stop(sessions.popitem()[1])
+    for dc_id in list(getattr(client, "_dc_sessions", {})):
+        await _drop_dc(client, dc_id)
 
 
 def _location(file_id):
@@ -119,14 +156,15 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
         raise
     except Exception as e:
         raise UseLibrary(f"cannot decode file id: {e}")
-    session = await _session(client, key, file_id.dc_id, on_wait)
+    count = CONNECTIONS if size >= TURBO_MIN_SIZE else 1
+    sessions = await _sessions(client, key, file_id.dc_id, count, on_wait)
     gate = await speedlimit.gate_for(client, "download")
     part = path + ".part"
     # resume: chunks are written in order, so every complete chunk already on disk is valid
     done = 0
     if size and os.path.exists(part):
         done = min(os.path.getsize(part), size - 1) // CHUNK * CHUNK
-    offset = done
+    offset = resumed = done
     pauses, started = gate.pauses, time.monotonic()
     pending = deque()
     try:
@@ -134,8 +172,9 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
             out.seek(done)
             out.truncate()
             while True:
-                window = PARALLEL_CHUNKS if size else 1
+                window = speedlimit.DOWNLOAD_PARALLEL + READ_AHEAD if size else 1
                 while len(pending) < window and (not size or offset < size):
+                    session = sessions[offset // CHUNK % len(sessions)]  # spread over the connections
                     pending.append(asyncio.create_task(_chunk(session, gate, location, offset, on_wait)))
                     offset += CHUNK
                 if not pending:
@@ -151,8 +190,9 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
         raise
     except Exception:
         # a broken / revoked DC session must not be reused by the next attempt
-        client._dc_sessions.pop(file_id.dc_id, None)
-        await _stop(session)
+        for task in pending:
+            task.cancel()
+        await _drop_dc(client, file_id.dc_id)
         raise
     finally:
         for task in pending:
@@ -161,9 +201,11 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
     if size and done < size:
         raise IOError(f"Incomplete download ({done} of {size} bytes)")
     os.replace(part, path)
-    if gate.pauses > pauses:
-        logger.info(f"Downloaded {done} bytes in {time.monotonic() - started:.0f}s "
-                    f"with {gate.pauses - pauses} rate-limit pause(s)")
+    if size >= TURBO_MIN_SIZE:
+        took = max(time.monotonic() - started, 0.001)
+        logger.info(f"Downloaded {(done - resumed) / 1048576:.0f} MB in {took:.0f}s = "
+                    f"{(done - resumed) / 1048576 / took:.1f} MB/s ({len(sessions)} connections, "
+                    f"DC{file_id.dc_id}, {gate.pauses - pauses} rate-limit pause(s))")
 
 
 async def with_stall_timeout(factory, stall=STALL_TIMEOUT):
