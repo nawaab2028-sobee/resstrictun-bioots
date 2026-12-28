@@ -76,6 +76,18 @@ class Database:
         return user.get('thumbnail', None)
     async def del_thumbnail(self, id):
         await self.col.update_one({'id': int(id)}, {'$unset': {'thumbnail': ""}})
+    # Caption keywords to remove
+    async def get_remove_keywords(self, id):
+        user = await self._user(id)
+        return user.get('remove_keywords', [])
+    async def set_remove_keywords(self, id, keywords):
+        await self.col.update_one({'id': int(id)}, {'$set': {'remove_keywords': list(keywords)}}, upsert=True)
+    # Automatic removal of the thumbnail already applied on videos
+    async def get_auto_remove_thumb(self, id):
+        user = await self._user(id)
+        return bool(user.get('auto_remove_thumb', False))
+    async def set_auto_remove_thumb(self, id, value):
+        await self.col.update_one({'id': int(id)}, {'$set': {'auto_remove_thumb': bool(value)}}, upsert=True)
     # cantarella / Modified by You
     # Don't Remove Credit
     # Telegram Channel @cantarellabots
