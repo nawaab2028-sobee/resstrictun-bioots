@@ -2,6 +2,7 @@
 pyrofork==2.3.69
 TgCrypto
 Pillow
+uvloop; sys_platform != "win32"
 
 # --- Asynchronous & Networking ---
 aiohttp==3.9.5

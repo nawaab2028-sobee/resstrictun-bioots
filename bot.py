@@ -1,4 +1,14 @@
 import asyncio
+
+# Faster event loop. Must be set before pyrogram is imported (it picks up the loop on import).
+try:
+    import uvloop
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+    asyncio.set_event_loop(asyncio.new_event_loop())
+    EVENT_LOOP = "uvloop"
+except ImportError:
+    EVENT_LOOP = "asyncio"
+
 import datetime
 import sys
 import os
@@ -77,6 +87,7 @@ class Bot(Client):
                 await asyncio.sleep(15)
 
         me = await self.get_me()
+        logger.info(f"Event loop: {EVENT_LOOP}")
 
         # 3. DB Stats
         try:
