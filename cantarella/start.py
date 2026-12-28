@@ -4,6 +4,7 @@ import os
 import re
 import mimetypes
 import asyncio
+import inspect
 import random
 import time
 import shutil
@@ -30,6 +31,8 @@ FATAL_DEST_ERRORS = tuple(
     ) if hasattr(_perr, _n)
 )
 from database.db import db
+from cantarella.caption import original_html, build_caption, fit_caption, remove_keywords
+from cantarella.thumbnail import prepare_thumb
 import math
 from logger import LOGGER
 logger = LOGGER(__name__)
@@ -132,7 +135,6 @@ class script(object):
 <b>⏳ ETA:</b> <code>{eta}</code>
 </blockquote>
 """
-    CAPTION = """<b><a href="https://t.me/TeamCinderella"></a></b>\n\n<b>⚜️ Powered By : <a href="https://t.me/SmartBoy_ApnaMS">THE UPDATED GUYS 😎</a></b>"""
     LIMIT_REACHED = """<b>🚫 Daily Limit Exceeded</b>
 <b>Your 5 free saves for today have been used.</b>
 <i>Quota resets automatically after 24 hours from first download.</i>
@@ -454,7 +456,7 @@ class Batch:
         self.bot_allowed = False
         self.smsg = None
         self.error = None  # (text, stop_task) of the latest failure
-        self.custom_thumb = None  # downloaded once per task
+        self.custom_thumb = None  # (thumb, full-size cover), prepared once per task
 
     def fail(self, e, where):
         text, stop = errors.explain(e)
@@ -667,6 +669,7 @@ async def process_message(batch, msgid, update_progress):
         await update_progress(f"⏸ Telegram rate limit, resuming in {TimeFormatter(seconds * 1000)}", force=True)
 
     if batch.kind == "public":
+        probe = None
         try:
             probe = await flood.run(("bot", "fetch"), lambda: client.get_messages(batch.target, msgid), on_wait)
             if probe.empty:
@@ -675,8 +678,33 @@ async def process_message(batch, msgid, update_progress):
             raise
         except Exception as e:
             logger.info(f"Bot could not inspect {batch.target}/{msgid}: {e}")
+        if probe is not None and await needs_reupload(batch, probe):
+            # a copy would keep the old thumbnail, so download and upload it with the bot
+            return await handle_restricted_content(batch, client, "bot", probe, msgid, on_wait)
         try:
             extra = {} if batch.use_dump else {"reply_to_message_id": message.id}
+            template = await db.get_caption(batch.user_id)
+            keywords = await db.get_remove_keywords(batch.user_id)
+            text = getattr(probe, "text", None)
+            if text and keywords:
+                original = message_html(text)
+                cleaned = remove_keywords(original, keywords)
+                if cleaned != original:
+                    if not cleaned:
+                        return "skip"
+                    await send_with_retry(lambda: client.send_message(
+                        batch.dest, cleaned, parse_mode=enums.ParseMode.HTML, **extra), on_wait)
+                    await db.add_traffic(batch.user_id)
+                    return "ok"
+            media_name = getattr(getattr(probe, "media", None), "value", None)
+            media = getattr(probe, media_name, None) if media_name else None
+            has_caption_slot = media_name in ("video", "document", "photo", "audio", "animation", "voice")
+            if has_caption_slot and (template or (keywords and probe.caption)):
+                caption, is_html = user_caption(
+                    probe, template, keywords, getattr(media, "file_name", None) or "",
+                    getattr(media, "file_size", 0) or 0)
+                extra["caption"] = caption
+                extra["parse_mode"] = enums.ParseMode.HTML if is_html else enums.ParseMode.DISABLED
             await send_with_retry(lambda: client.copy_message(
                 chat_id=batch.dest, from_chat_id=batch.target, message_id=msgid, **extra), on_wait)
         except (asyncio.CancelledError, flood.FloodTooLong):
@@ -698,6 +726,65 @@ async def process_message(batch, msgid, update_progress):
     return await handle_restricted_content(batch, account, key, msg, msgid, on_wait)
 
 
+def message_html(value):
+    """Caption / text of a message as HTML."""
+    try:
+        return value.html
+    except Exception:
+        return html.escape(str(value))
+
+
+def user_caption(msg, template, keywords, file_name, file_size):
+    """(caption, is_html): the original caption minus the keywords, plus the user's custom caption."""
+    original = remove_keywords(original_html(msg), keywords)
+    caption = build_caption(template, original, file_name, humanbytes(file_size))
+    return fit_caption(caption, 1024)
+
+
+def is_video_media(msg_type, media):
+    return msg_type == "Video" or (
+        msg_type == "Document" and (getattr(media, "mime_type", "") or "").startswith("video/"))
+
+
+async def needs_reupload(batch, msg):
+    """Public posts: must the file be uploaded again to change its thumbnail?"""
+    msg_type = get_message_type(msg)
+    if msg_type not in ("Video", "Document"):
+        return False
+    if getattr(msg, "has_protected_content", False) or getattr(
+            getattr(msg, "chat", None), "has_protected_content", False):
+        return False
+    media = getattr(msg, msg_type.lower())
+    size = getattr(media, "file_size", 0) or 0
+    if size > BOT_UPLOAD_LIMIT:
+        return False  # the bot cannot upload it: a normal copy still delivers the file
+    if size > FREE_LIMIT_SIZE and not await db.has_unlimited_access(batch.user_id):
+        return False
+    if await db.get_thumbnail(batch.user_id):
+        return True
+    return is_video_media(msg_type, media) and await db.get_auto_remove_thumb(batch.user_id)
+
+
+async def custom_thumbnail(batch):
+    """(thumb, cover) of the user's own thumbnail, or (None, None)."""
+    if batch.custom_thumb and all(os.path.exists(p) for p in batch.custom_thumb):
+        return batch.custom_thumb
+    thumb_id = await db.get_thumbnail(batch.user_id)
+    if not thumb_id:
+        return None, None
+    base = f"downloads/{batch.message.id}"
+    try:
+        full = await transfer.download(batch.client, "bot", thumb_id, f"{base}/cover.jpg")
+        small = await asyncio.to_thread(prepare_thumb, full, f"{base}/custom_thumb.jpg")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to download custom thumb: {e}")
+        return None, None
+    batch.custom_thumb = (small, full)
+    return batch.custom_thumb
+
+
 def safe_file_name(msg, msg_type, msgid):
     media = getattr(msg, msg_type.lower())
     name = os.path.basename((getattr(media, "file_name", None) or "").replace("\\", "/")).strip(". ")
@@ -717,8 +804,17 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
 
     if msg_type == "Text":
         try:
-            await send_with_retry(lambda: client.send_message(
-                dest_chat, msg.text, entities=msg.entities), on_wait)
+            keywords = await db.get_remove_keywords(batch.user_id)
+            original = message_html(msg.text)
+            cleaned = remove_keywords(original, keywords)
+            if cleaned == original:
+                await send_with_retry(lambda: client.send_message(
+                    dest_chat, msg.text, entities=msg.entities), on_wait)
+            elif cleaned:
+                await send_with_retry(lambda: client.send_message(
+                    dest_chat, cleaned, parse_mode=enums.ParseMode.HTML), on_wait)
+            else:
+                return "skip"  # the whole message was removed keywords
             return "ok"
         except (asyncio.CancelledError, flood.FloodTooLong):
             raise
@@ -761,47 +857,41 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
                 msg = await account.get_messages(batch.target, msgid)
                 media = getattr(msg, msg_type.lower())
 
-        ph_path = None
-        if batch.custom_thumb and os.path.exists(batch.custom_thumb):
-            ph_path = batch.custom_thumb
-        else:
-            thumb_id = await db.get_thumbnail(batch.user_id)
-            if thumb_id:
-                try:
-                    ph_path = batch.custom_thumb = await transfer.download(
-                        client, "bot", thumb_id, f"downloads/{message.id}/custom_thumb.jpg")
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.error(f"Failed to download custom thumb: {e}")
-        if not ph_path and msg_type in ("Video", "Document") and getattr(media, "thumbs", None):
+        # the user's own thumbnail always wins; otherwise keep the source one,
+        # unless "Automatic Remove Thumbnails" is on and this is a video
+        ph_path, cover_path = None, None
+        if msg_type != "Photo":
+            ph_path, cover_path = await custom_thumbnail(batch)
+        remove_old = is_video_media(msg_type, media) and await db.get_auto_remove_thumb(batch.user_id)
+        if not ph_path and not remove_old and msg_type in ("Video", "Document") and getattr(media, "thumbs", None):
             try:
                 ph_path = await transfer.download(account, key, media.thumbs[0].file_id, f"{temp_dir}/thumb.jpg")
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.warning(f"Thumbnail skipped: {e}")
+        if msg_type != "Video" or "cover" not in inspect.signature(client.send_video).parameters:
+            cover_path = None  # HD cover exists for videos only (pyrofork 2.3.69+)
 
-        file_name = os.path.basename(path)
-        custom_caption = await db.get_caption(batch.user_id)
-        if custom_caption:
-            # plain replace: a stray { } in a user's caption used to crash the task
-            final_caption = custom_caption.replace("{filename}", file_name).replace("{size}", humanbytes(file_size))
-        else:
-            final_caption = script.CAPTION
-            if msg.caption:
-                final_caption += f"\n\n{msg.caption}"
+        template = await db.get_caption(batch.user_id)
+        keywords = await db.get_remove_keywords(batch.user_id)
+        final_caption, is_html = user_caption(msg, template, keywords, os.path.basename(path), file_size)
+        parse_mode = enums.ParseMode.HTML if is_html else enums.ParseMode.DISABLED
 
-        async def deliver(caption):
+        async def deliver(caption, mode, cover):
+            common = dict(caption=caption, parse_mode=mode)
+
             def send(report):
                 if msg_type == "Document":
-                    return client.send_document(dest_chat, path, thumb=ph_path, caption=caption, progress=report)
+                    return client.send_document(dest_chat, path, thumb=ph_path, progress=report, **common)
                 if msg_type == "Video":
+                    extra = {"cover": cover} if cover else {}
                     return client.send_video(dest_chat, path, duration=media.duration, width=media.width,
-                                             height=media.height, thumb=ph_path, caption=caption, progress=report)
+                                             height=media.height, thumb=ph_path, progress=report,
+                                             **common, **extra)
                 if msg_type == "Audio":
-                    return client.send_audio(dest_chat, path, thumb=ph_path, caption=caption, progress=report)
-                return client.send_photo(dest_chat, path, caption=caption)
+                    return client.send_audio(dest_chat, path, thumb=ph_path, progress=report, **common)
+                return client.send_photo(dest_chat, path, **common)
 
             async def attempt_send():
                 progress.reset()
@@ -814,11 +904,17 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
 
         await progress.show("<b>⬆️ Starting Upload...</b>")
         try:
-            await deliver(final_caption)
+            await deliver(final_caption, parse_mode, cover_path)
         except Exception as e:
-            if type(e).__name__ != "MediaCaptionTooLong":
+            name = type(e).__name__
+            if name == "MediaCaptionTooLong":
+                plain = html.unescape(re.sub(r"<[^>]+>", "", final_caption))
+                await deliver(plain[:900], enums.ParseMode.DISABLED, cover_path)
+            elif cover_path and ("Photo" in name or "Cover" in name):
+                logger.warning(f"HD cover rejected ({name}), sending with the normal thumbnail")
+                await deliver(final_caption, parse_mode, None)
+            else:
                 raise
-            await deliver((msg.caption or "")[:1024])
         return "ok"
     except (asyncio.CancelledError, flood.FloodTooLong):
         raise
