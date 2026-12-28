@@ -7,6 +7,7 @@ import asyncio
 import inspect
 import random
 import time
+from collections import deque
 import shutil
 import pyrogram
 import requests
@@ -269,12 +270,12 @@ class Progress:
 
     def __init__(self, smsg):
         self.smsg = smsg
-        self.started = time.time()
-        self.last = 0.0
+        self.reset()
 
     def reset(self):
-        self.started = time.time()
+        self.started = time.monotonic()
         self.last = 0.0
+        self.samples = deque([(self.started, 0)])  # for the rolling speed
 
     async def show(self, text):
         try:
@@ -283,12 +284,18 @@ class Progress:
             pass  # a status edit must never break or delay the transfer
 
     async def __call__(self, current, total):
-        now = time.time()
-        if now - self.last < 5 or not total:
+        now = time.monotonic()
+        if not total or (now - self.last < 5 and current < total):
             return
         self.last = now
         elapsed = max(now - self.started, 0.001)
-        speed = current / elapsed
+        average = current / elapsed
+        # speed over the last ~20 seconds: long enough to include Telegram's pauses fairly
+        self.samples.append((now, current))
+        while len(self.samples) > 2 and now - self.samples[1][0] >= 20:
+            self.samples.popleft()
+        then, before = self.samples[0]
+        speed = max(current - before, 0) / max(now - then, 0.001)
         percentage = min(current * 100 / total, 100)
         filled = int(percentage / 5)
         await self.show(script.PROGRESS_BAR.format(
@@ -298,7 +305,7 @@ class Progress:
             total=humanbytes(total),
             speed=humanbytes(speed),
             elapsed=TimeFormatter(elapsed * 1000),
-            eta=TimeFormatter((total - current) / speed * 1000 if speed else 0)
+            eta=TimeFormatter((total - current) / average * 1000 if average else 0)
         ))
 
     async def flood(self, seconds):
@@ -466,6 +473,17 @@ class Batch:
         self.error = (text, stop)
         return "fail"
 
+    async def premium_login(self):
+        """True if the requester's own /login account has Telegram Premium."""
+        try:
+            acc = await self.user_client()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.info(f"Login of {self.user_id} not usable: {e}")
+            return False
+        return bool(getattr(acc, "_is_premium", False))
+
     async def user_client(self):
         if self.acc is None:
             session = await db.get_session(self.user_id)
@@ -621,10 +639,21 @@ async def get_source_message(batch, msgid, on_wait):
     """
     Returns (message, account, gate_key, status).
     Bot first (when the requester is a member and the content is not protected),
-    otherwise the requester's own /login session, as before.
+    otherwise the requester's own /login session. A Premium login goes first,
+    because Telegram does not speed-limit it.
     """
     client, target = batch.client, batch.target
     if batch.bot_allowed:
+        # a Premium login is not held to the free-account speed limit, so prefer it
+        if await batch.premium_login():
+            try:
+                found = await get_with_login(batch, msgid, on_wait)
+                if found[0] is not None and not found[0].empty:
+                    return found
+            except (asyncio.CancelledError, flood.FloodTooLong):
+                raise
+            except Exception as e:
+                logger.info(f"Premium login cannot read {target}/{msgid}, using the bot: {e}")
         try:
             msg = await flood.run(("bot", "fetch"), lambda: client.get_messages(target, msgid), on_wait)
             protected = getattr(msg, "has_protected_content", False) or getattr(
@@ -637,6 +666,11 @@ async def get_source_message(batch, msgid, on_wait):
             logger.info(f"Bot cannot read {target}/{msgid}: {e}")
             batch.bot_allowed = False
 
+    return await get_with_login(batch, msgid, on_wait)
+
+
+async def get_with_login(batch, msgid, on_wait):
+    target = batch.target
     acc = await batch.user_client()
     if acc is None:
         return None, None, None, "login"
