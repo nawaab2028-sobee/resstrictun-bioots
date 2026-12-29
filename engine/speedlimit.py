@@ -24,12 +24,12 @@ from logger import LOGGER
 
 logger = LOGGER(__name__)
 
-VERSION = "v6"
+VERSION = "v7"
 MAX_FLOOD_WAIT = int(os.environ.get("MAX_FLOOD_WAIT", "3600"))  # longer than this -> stop the task
 QUIET_SECONDS = 60      # shorter pauses are waited out without telling the user
 MAX_PARALLEL = 4        # upload requests in flight per account
 # turbo download: chunk requests in flight per account (env TURBO_PARALLEL)
-DOWNLOAD_PARALLEL = max(1, min(32, int(os.environ.get("TURBO_PARALLEL", "12"))))
+DOWNLOAD_PARALLEL = max(1, min(98, int(os.environ.get("TURBO_PARALLEL", "32"))))
 RECOVER_AFTER = 32      # successful requests before one more parallel request is allowed
 DOWNLOAD_RECOVER_AFTER = 8  # downloads climb back to turbo speed sooner after a pause
 MARGIN = 0.5            # added to Telegram's wait, only to absorb clock jitter
@@ -61,6 +61,7 @@ class Gate:
         self.streak = 0
         self.pauses = 0
         self.paused_seconds = 0.0
+        self.eased = 0.0
         self.freed = asyncio.Event()
 
     def set_limit(self, limit):
@@ -69,6 +70,20 @@ class Gate:
             self.window = limit
         self.limit = limit
         self.freed.set()
+
+    def fresh(self):
+        """A new file starts at full speed. A wait Telegram asked for is still honoured."""
+        self.window, self.streak, self.eased = self.limit, 0, 0.0
+
+    def ease(self):
+        """Connections are failing under the load: halve the parallel requests for this file."""
+        now = time.monotonic()
+        if now - self.eased < 10:
+            return
+        self.eased = now
+        self.limit = max(8, self.limit // 2)
+        self.window = min(self.window, self.limit)
+        logger.warning(f"Connection trouble ({self.name}); parallel requests lowered to {self.limit}")
 
     async def _enter(self, on_wait):
         while True:

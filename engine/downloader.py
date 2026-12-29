@@ -82,3 +82,10 @@ async def fetch_to_file(fetch, path, size, identity, parallel, progress=None):
     os.replace(part, path)
     _STATE.pop(path, None)
     return received - start_bytes
+
+
+def forget(folder):
+    """Drops the resume notes of every file inside `folder`."""
+    prefix = folder.rstrip("/") + "/"
+    for path in [p for p in _STATE if p.startswith(prefix)]:
+        _STATE.pop(path, None)

@@ -31,10 +31,10 @@ logger = LOGGER(__name__)
 
 CHUNK = downloader.CHUNK
 # connections per data centre for one big file (env TURBO_CONNECTIONS)
-CONNECTIONS = max(1, min(8, int(os.environ.get("TURBO_CONNECTIONS", "4"))))
+CONNECTIONS = max(1, min(12, int(os.environ.get("TURBO_CONNECTIONS", "8"))))
 TURBO_MIN_SIZE = 10 * 1024 * 1024  # smaller files do not need extra connections
 # bigger file -> more connections and more parts in flight: (from this size, connections, parts)
-SIZE_STEPS = ((1024 * 1024 * 1024, 8, 24), (500 * 1024 * 1024, 6, 18))
+SIZE_STEPS = ((1024 * 1024 * 1024, 12, 98), (500 * 1024 * 1024, 10, 58))
 
 
 def turbo_plan(size):
@@ -63,6 +63,16 @@ async def _open_session(client, dc_id, auth_key, test):
 
 async def _first_session(client, key, dc_id, on_wait):
     """Creates the authorised key for this DC (exporting the login once if needed)."""
+    known = client._dc_keys.get(dc_id)
+    if known:  # authorised earlier: a new connection with the same key, no new export
+        session = await _open_session(client, dc_id, *known)
+        try:
+            await session.start()
+        except BaseException:
+            client._dc_keys.pop(dc_id, None)
+            await _stop(session)
+            raise
+        return {"auth_key": known[0], "test": known[1], "sessions": [session]}
     gate = (key, f"auth-dc{dc_id}")
     await flood.wait(gate, on_wait)
     try:
@@ -88,29 +98,32 @@ async def _first_session(client, key, dc_id, on_wait):
     except BaseException:
         await _stop(session)
         raise
+    client._dc_keys[dc_id] = (auth_key, test)
     return {"auth_key": auth_key, "test": test, "sessions": [session]}
 
 
 async def _sessions(client, key, dc_id, count, on_wait):
     """Returns up to `count` connections to this DC, all using the same authorised key."""
     if not hasattr(client, "_dc_sessions"):
-        client._dc_sessions, client._dc_lock = {}, asyncio.Lock()
+        client._dc_sessions, client._dc_lock, client._dc_keys = {}, asyncio.Lock(), {}
     async with client._dc_lock:
         pool = client._dc_sessions.get(dc_id)
         if pool is None:
             pool = client._dc_sessions[dc_id] = await _first_session(client, key, dc_id, on_wait)
-        while len(pool["sessions"]) < count:
-            session = await _open_session(client, dc_id, pool["auth_key"], pool["test"])
-            try:
-                await session.start()
-            except asyncio.CancelledError:
+        # open the missing connections all at the same time
+        new = [await _open_session(client, dc_id, pool["auth_key"], pool["test"])
+               for _ in range(count - len(pool["sessions"]))]
+        try:
+            results = await asyncio.gather(*(x.start() for x in new), return_exceptions=True)
+        except asyncio.CancelledError:
+            await asyncio.gather(*(_stop(x) for x in new))
+            raise
+        for session, error in zip(new, results):
+            if isinstance(error, BaseException):
                 await _stop(session)
-                raise
-            except Exception as e:
-                await _stop(session)
-                logger.warning(f"Extra connection to DC{dc_id} failed ({e}); using {len(pool['sessions'])}")
-                break
-            pool["sessions"].append(session)
+                logger.warning(f"Extra connection to DC{dc_id} failed: {error}")
+            else:
+                pool["sessions"].append(session)
         return pool["sessions"][:count]
 
 
@@ -147,8 +160,10 @@ async def _chunk(session, gate, location, offset, on_wait):
         try:
             result = await gate.run(lambda: session.invoke(
                 raw.functions.upload.GetFile(location=location, offset=offset, limit=CHUNK),
-                sleep_threshold=0), on_wait)
+                # many parts share the line, so each one may take longer than the 15s default
+                retries=2, timeout=45, sleep_threshold=0), on_wait)
         except (OSError, asyncio.TimeoutError, TimeoutError):
+            gate.ease()
             errors += 1
             if errors >= 5:
                 raise
@@ -183,6 +198,7 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
         raise
     except Exception:
         # a broken / revoked DC session must not be reused by the next attempt
+        client._dc_keys.pop(file_id.dc_id, None)
         await _drop_dc(client, file_id.dc_id)
         raise
     if size >= TURBO_MIN_SIZE:
@@ -250,8 +266,9 @@ async def download(client, key, file_id_str, path, size=0, report=None, on_wait=
             await report(current, total)
 
     # one file at a time per account (the same login may be used by two bot users)
-    account = (await speedlimit.gate_for(client, "download")).name
-    async with _FILE_QUEUE.setdefault(account, asyncio.Lock()):
+    gate = await speedlimit.gate_for(client, "download")
+    async with _FILE_QUEUE.setdefault(gate.name, asyncio.Lock()):
+        gate.fresh()
         try:
             # no outer stall timer here: every chunk request has its own timeout,
             # and a long rate-limit pause must not be mistaken for a stall
@@ -270,6 +287,9 @@ async def download(client, key, file_id_str, path, size=0, report=None, on_wait=
                 await asyncio.sleep(attempt * 3)
         except UseLibrary as e:
             logger.info(f"Using library downloader: {e}")
+        finally:
+            # done (or cancelled / failed): close this file's connections, the next one starts fresh
+            await close_sessions(client)
 
     async def library():
         runner = await with_stall_timeout(
