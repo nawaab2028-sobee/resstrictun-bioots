@@ -20,7 +20,7 @@ from pyrogram.errors import (
     FileReferenceExpired
 )
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InputMediaPhoto, ReplyKeyboardRemove
-from engine import clients, errors, flood, jobs, transfer
+from engine import clients, errors, flood, jobs, transfer, mp4fix
 import pyrogram.errors as _perr
 # Errors that mean "the dump chat itself can't be written to" -> stop the task, never mix destinations
 FATAL_DEST_ERRORS = tuple(
@@ -906,6 +906,17 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
                 logger.warning(f"Thumbnail skipped: {e}")
         if msg_type != "Video" or "cover" not in inspect.signature(client.send_video).parameters:
             cover_path = None  # HD cover exists for videos only (pyrofork 2.3.69+)
+
+        if is_video_media(msg_type, media):
+            # a picture stored inside the file would cover the video (only sound plays)
+            try:
+                result = await asyncio.to_thread(mp4fix.clean, path, bool(batch.custom_thumb or remove_old))
+                if result:
+                    logger.info(f"Video {msgid}: tracks [{result[1]}], removed: {', '.join(result[0]) or 'nothing'}")
+                else:
+                    logger.info(f"Video {msgid}: not an MP4 file, left as it is")
+            except Exception as e:
+                logger.warning(f"Video {msgid}: could not check the file: {e}")
 
         template = await db.get_caption(batch.user_id)
         keywords = await db.get_remove_keywords(batch.user_id)
