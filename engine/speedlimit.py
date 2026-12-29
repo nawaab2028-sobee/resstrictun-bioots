@@ -24,7 +24,7 @@ from logger import LOGGER
 
 logger = LOGGER(__name__)
 
-VERSION = "v5"
+VERSION = "v6"
 MAX_FLOOD_WAIT = int(os.environ.get("MAX_FLOOD_WAIT", "3600"))  # longer than this -> stop the task
 QUIET_SECONDS = 60      # shorter pauses are waited out without telling the user
 MAX_PARALLEL = 4        # upload requests in flight per account
@@ -62,6 +62,13 @@ class Gate:
         self.pauses = 0
         self.paused_seconds = 0.0
         self.freed = asyncio.Event()
+
+    def set_limit(self, limit):
+        """Parallel requests for the next file (big files get more)."""
+        if self.window >= self.limit or self.window > limit:
+            self.window = limit
+        self.limit = limit
+        self.freed.set()
 
     async def _enter(self, on_wait):
         while True:

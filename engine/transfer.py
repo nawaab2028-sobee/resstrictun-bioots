@@ -33,6 +33,19 @@ CHUNK = downloader.CHUNK
 # connections per data centre for one big file (env TURBO_CONNECTIONS)
 CONNECTIONS = max(1, min(8, int(os.environ.get("TURBO_CONNECTIONS", "4"))))
 TURBO_MIN_SIZE = 10 * 1024 * 1024  # smaller files do not need extra connections
+# bigger file -> more connections and more parts in flight: (from this size, connections, parts)
+SIZE_STEPS = ((1024 * 1024 * 1024, 8, 24), (500 * 1024 * 1024, 6, 18))
+
+
+def turbo_plan(size):
+    """(connections, parallel parts) for a file of this size."""
+    connections, parallel = CONNECTIONS, speedlimit.DOWNLOAD_PARALLEL
+    for minimum, more_connections, more_parallel in SIZE_STEPS:
+        if size >= minimum:
+            # the environment settings are the base; big files scale up from them
+            return max(connections, more_connections), max(parallel, more_parallel)
+    return (connections if size >= TURBO_MIN_SIZE else 1), parallel
+
 STALL_TIMEOUT = int(os.environ.get("STALL_TIMEOUT", "180"))
 _FILE_QUEUE = {}  # account -> lock
 
@@ -154,15 +167,16 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
         raise
     except Exception as e:
         raise UseLibrary(f"cannot decode file id: {e}")
-    count = CONNECTIONS if size >= TURBO_MIN_SIZE else 1
+    count, parallel = turbo_plan(size)
     sessions = await _sessions(client, key, file_id.dc_id, count, on_wait)
     gate = await speedlimit.gate_for(client, "download")
+    gate.set_limit(parallel)
     pauses, paused, started = gate.pauses, gate.paused_seconds, time.monotonic()
     try:
         if size:
             moved = await downloader.fetch_to_file(
                 lambda n, offset: _chunk(sessions[n % len(sessions)], gate, location, offset, on_wait),
-                path, size, (file_id.media_id, size), speedlimit.DOWNLOAD_PARALLEL, progress)
+                path, size, (file_id.media_id, size), parallel, progress)
         else:
             moved = await _sequential(sessions[0], gate, location, path, progress, on_wait)
     except (UseLibrary, asyncio.CancelledError, speedlimit.FloodTooLong):
@@ -177,7 +191,7 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
         who = "bot" if key == "bot" else f"user login, Premium={getattr(client, '_is_premium', None)}"
         logger.info(
             f"Downloaded {moved / 1048576:.0f} MB in {took:.0f}s = {moved / 1048576 / took:.1f} MB/s | "
-            f"via {who} | {len(sessions)} connections, DC{file_id.dc_id} | "
+            f"via {who} | {len(sessions)} connections x {parallel} parallel, DC{file_id.dc_id} | "
             f"Telegram speed limit: {gate.pauses - pauses} pause(s), {waited:.0f}s waiting, "
             f"{moved / 1048576 / max(took - waited, 0.001):.1f} MB/s while not paused")
 
