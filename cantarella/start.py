@@ -20,7 +20,7 @@ from pyrogram.errors import (
     FileReferenceExpired
 )
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery, InputMediaPhoto, ReplyKeyboardRemove
-from engine import clients, errors, flood, jobs, transfer, mp4fix
+from engine import clients, errors, flood, jobs, transfer, mp4fix, frames, cleanup
 import pyrogram.errors as _perr
 # Errors that mean "the dump chat itself can't be written to" -> stop the task, never mix destinations
 FATAL_DEST_ERRORS = tuple(
@@ -325,8 +325,17 @@ async def fetch_photo_url(fallback):
     except Exception as e:
         logger.warning(f"Failed to fetch image from API: {e}")
         return fallback
+async def reset_user(user_id):
+    """Stops the user's task and closes their old connections. Saved settings and login stay."""
+    was_running = await jobs.cancel(user_id)
+    await clients.drop(user_id)
+    return was_running
+
+
 @Client.on_message(filters.command(["start"]))
 async def send_start(client: Client, message: Message):
+    if await reset_user(message.from_user.id):
+        await message.reply_text("🛑 Old task stopped and cleared. You can start fresh now.")
     await db.add_user(message.from_user.id, message.from_user.first_name)
     await db.mark_active(message.from_user.id)
     try:
@@ -384,7 +393,7 @@ async def send_plan(client: Client, message: Message):
 # (e.g. the keyboard stayed on screen after a restart). Login cancelling itself lives in session.py.
 @Client.on_message(filters.command(["cancel"]) | (filters.private & filters.regex(r"(?i)^❌\s*cancel$")))
 async def send_cancel(client: Client, message: Message):
-    was_running = await jobs.cancel(message.from_user.id)
+    was_running = await reset_user(message.from_user.id)
     await message.reply_text(
         "❌ Batch Process Cancelled Successfully." if was_running else "ℹ️ Nothing to cancel right now.",
         reply_markup=ReplyKeyboardRemove()
@@ -904,7 +913,8 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
                 raise
             except Exception as e:
                 logger.warning(f"Thumbnail skipped: {e}")
-        if msg_type != "Video" or "cover" not in inspect.signature(client.send_video).parameters:
+        can_cover = msg_type == "Video" and "cover" in inspect.signature(client.send_video).parameters
+        if not can_cover:
             cover_path = None  # HD cover exists for videos only (pyrofork 2.3.69+)
 
         if is_video_media(msg_type, media):
@@ -917,6 +927,14 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
                     logger.info(f"Video {msgid}: not an MP4 file, left as it is")
             except Exception as e:
                 logger.warning(f"Video {msgid}: could not check the file: {e}")
+
+        # old thumbnail removed and none of the user's own: show a frame of the video,
+        # otherwise the preview is an empty black / grey box
+        if remove_old and not ph_path:
+            frame = await frames.grab(path, temp_dir, getattr(media, "duration", 0) or 0)
+            if frame:
+                ph_path = await asyncio.to_thread(prepare_thumb, frame, f"{temp_dir}/auto_thumb.jpg")
+                cover_path = frame if can_cover else None
 
         template = await db.get_caption(batch.user_id)
         keywords = await db.get_remove_keywords(batch.user_id)
@@ -967,6 +985,7 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
         return batch.fail(e, "send")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+        cleanup.after_file(temp_dir)
         if smsg is not None:
             try:
                 await client.delete_messages(message.chat.id, [smsg.id])
