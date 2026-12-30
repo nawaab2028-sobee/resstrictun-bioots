@@ -18,6 +18,7 @@ from pyrogram.types import Message, BotCommand
 from pyrogram.errors import FloodWait, RPCError
 from config import API_ID, API_HASH, BOT_TOKEN, LOG_CHANNEL, OWNER_ID
 from database.db import db
+from engine import upload
 from logger import LOGGER
 
 # Keep-alive server (Render / Heroku)
@@ -55,6 +56,7 @@ class Bot(Client):
             ipv6=False,
             in_memory=False,
         )
+        upload.install(self)  # multi-connection uploader, Pyrogram's own one as backup
         self._keep_alive_started = False
 
     async def start(self):
