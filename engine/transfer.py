@@ -20,7 +20,7 @@ import os
 import time
 
 from pyrogram import raw
-from pyrogram.errors import AuthBytesInvalid
+from pyrogram.errors import AuthBytesInvalid, InternalServerError, ServiceUnavailable
 from pyrogram.file_id import FileId, FileType
 from pyrogram.session import Auth, Session
 
@@ -46,7 +46,9 @@ def turbo_plan(size):
             return max(connections, more_connections), max(parallel, more_parallel)
     return (connections if size >= TURBO_MIN_SIZE else 1), parallel
 
-STALL_TIMEOUT = int(os.environ.get("STALL_TIMEOUT", "180"))
+STALL_TIMEOUT = int(os.environ.get("STALL_TIMEOUT", "120"))
+PART_TIMEOUT = int(os.environ.get("PART_TIMEOUT", "30"))  # one request for one part
+CONNECT_TIMEOUT = 30
 _FILE_QUEUE = {}  # account -> lock
 
 
@@ -61,16 +63,109 @@ async def _open_session(client, dc_id, auth_key, test):
         raise UseLibrary(f"session API differs: {e}")
 
 
+async def _start(session):
+    """Session.start() retries forever on a bad network, so give it a deadline."""
+    try:
+        await asyncio.wait_for(session.start(), CONNECT_TIMEOUT)
+    except BaseException:
+        await _stop(session)
+        raise
+
+
+async def open_many(client, dc_id, auth_key, test, count):
+    """Opens up to `count` connections at the same time; returns the ones that work."""
+    new = [await _open_session(client, dc_id, auth_key, test) for _ in range(count)]
+    tasks = [asyncio.create_task(_start(x)) for x in new]
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    except asyncio.CancelledError:
+        await asyncio.gather(*(_stop(x) for x in new))
+        raise
+    working = []
+    for session, error in zip(new, results):
+        if isinstance(error, BaseException):
+            logger.warning(f"Connection to DC{dc_id} failed: {type(error).__name__}: {error}")
+        else:
+            working.append(session)
+    return working
+
+
+class Links:
+    """The connections of one transfer. One that keeps failing is replaced on the side."""
+
+    def __init__(self, client, dc_id, auth_key, test, sessions):
+        self.client, self.args = client, (dc_id, auth_key, test)
+        self.sessions = sessions
+        self.bad = {}
+        self.renewing = {}
+
+    def __len__(self):
+        return len(self.sessions)
+
+    def pick(self, number):
+        for step in range(len(self.sessions)):
+            session = self.sessions[(number + step) % len(self.sessions)]
+            if session not in self.renewing:
+                return session
+        return self.sessions[number % len(self.sessions)]
+
+    def ok(self, session):
+        self.bad.pop(session, None)
+
+    def failed(self, session):
+        self.bad[session] = self.bad.get(session, 0) + 1
+        if self.bad[session] >= 2 and session not in self.renewing and session in self.sessions:
+            self.renewing[session] = asyncio.create_task(self._renew(session))
+
+    async def _renew(self, old):
+        try:
+            new = await open_many(self.client, *self.args, 1)
+            if new and old in self.sessions:
+                self.sessions[self.sessions.index(old)] = new[0]
+                logger.info(f"Replaced a slow connection to DC{self.args[0]}")
+                await _stop(old)
+        except Exception as e:
+            logger.warning(f"Could not replace a connection: {e}")
+        finally:
+            self.bad.pop(old, None)
+            self.renewing.pop(old, None)
+
+    async def settle(self):
+        tasks = list(self.renewing.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def request(links, number, gate, query, on_wait):
+    """One part request on one connection, through the account's rate-limit gate."""
+    used = []
+
+    def call():
+        used[:] = [links.pick(number)]
+        # retries=0: the part scheduler retries, on another connection
+        return used[0].invoke(query, retries=0, timeout=PART_TIMEOUT, sleep_threshold=0)
+
+    try:
+        result = await gate.run(call, on_wait)
+    except (OSError, asyncio.TimeoutError, InternalServerError, ServiceUnavailable) as e:
+        gate.ease()
+        if used:
+            links.failed(used[0])
+        raise IOError(f"part request failed: {type(e).__name__}: {e}") from e
+    links.ok(used[0])
+    return result
+
+
 async def _first_session(client, key, dc_id, on_wait):
     """Creates the authorised key for this DC (exporting the login once if needed)."""
     known = client._dc_keys.get(dc_id)
     if known:  # authorised earlier: a new connection with the same key, no new export
         session = await _open_session(client, dc_id, *known)
         try:
-            await session.start()
+            await _start(session)
         except BaseException:
             client._dc_keys.pop(dc_id, None)
-            await _stop(session)
             raise
         return {"auth_key": known[0], "test": known[1], "sessions": [session]}
     gate = (key, f"auth-dc{dc_id}")
@@ -78,12 +173,13 @@ async def _first_session(client, key, dc_id, on_wait):
     try:
         test = await client.storage.test_mode()
         foreign = dc_id != await client.storage.dc_id()
-        auth_key = (await Auth(client, dc_id, test).create()) if foreign else (await client.storage.auth_key())
+        auth_key = (await asyncio.wait_for(Auth(client, dc_id, test).create(), 45)) if foreign \
+            else (await client.storage.auth_key())
     except (TypeError, AttributeError) as e:
         raise UseLibrary(f"session API differs: {e}")
     session = await _open_session(client, dc_id, auth_key, test)
     try:
-        await session.start()
+        await _start(session)
         if foreign:
             for attempt in range(3):
                 exported = await flood.run(gate, lambda: client.invoke(
@@ -103,28 +199,16 @@ async def _first_session(client, key, dc_id, on_wait):
 
 
 async def _sessions(client, key, dc_id, count, on_wait):
-    """Returns up to `count` connections to this DC, all using the same authorised key."""
+    """Returns the pool of this DC: up to `count` connections sharing one authorised key."""
     if not hasattr(client, "_dc_sessions"):
         client._dc_sessions, client._dc_lock, client._dc_keys = {}, asyncio.Lock(), {}
     async with client._dc_lock:
         pool = client._dc_sessions.get(dc_id)
         if pool is None:
             pool = client._dc_sessions[dc_id] = await _first_session(client, key, dc_id, on_wait)
-        # open the missing connections all at the same time
-        new = [await _open_session(client, dc_id, pool["auth_key"], pool["test"])
-               for _ in range(count - len(pool["sessions"]))]
-        try:
-            results = await asyncio.gather(*(x.start() for x in new), return_exceptions=True)
-        except asyncio.CancelledError:
-            await asyncio.gather(*(_stop(x) for x in new))
-            raise
-        for session, error in zip(new, results):
-            if isinstance(error, BaseException):
-                await _stop(session)
-                logger.warning(f"Extra connection to DC{dc_id} failed: {error}")
-            else:
-                pool["sessions"].append(session)
-        return pool["sessions"][:count]
+        pool["sessions"] += await open_many(
+            client, dc_id, pool["auth_key"], pool["test"], max(0, count - len(pool["sessions"])))
+        return pool
 
 
 async def _stop(session):
@@ -154,24 +238,13 @@ def _location(file_id):
                file_reference=file_id.file_reference, thumb_size=file_id.thumbnail_size)
 
 
-async def _chunk(session, gate, location, offset, on_wait):
-    errors = 0
-    while True:
-        try:
-            result = await gate.run(lambda: session.invoke(
-                raw.functions.upload.GetFile(location=location, offset=offset, limit=CHUNK),
-                # many parts share the line, so each one may take longer than the 15s default
-                retries=2, timeout=45, sleep_threshold=0), on_wait)
-        except (OSError, asyncio.TimeoutError, TimeoutError):
-            gate.ease()
-            errors += 1
-            if errors >= 5:
-                raise
-            await asyncio.sleep(errors * 2)
-            continue
-        if not isinstance(result, raw.types.upload.File):
-            raise UseLibrary("CDN file")
-        return result.bytes
+async def _chunk(links, number, gate, location, offset, on_wait):
+    """One request for one 1 MB part. Raises IOError if it is worth trying again."""
+    result = await request(links, number, gate, raw.functions.upload.GetFile(
+        location=location, offset=offset, limit=CHUNK), on_wait)
+    if not isinstance(result, raw.types.upload.File):
+        raise UseLibrary("CDN file")
+    return result.bytes
 
 
 async def _direct(client, key, file_id_str, path, size, progress, on_wait):
@@ -183,42 +256,54 @@ async def _direct(client, key, file_id_str, path, size, progress, on_wait):
     except Exception as e:
         raise UseLibrary(f"cannot decode file id: {e}")
     count, parallel = turbo_plan(size)
-    sessions = await _sessions(client, key, file_id.dc_id, count, on_wait)
+    pool = await _sessions(client, key, file_id.dc_id, count, on_wait)
+    links = Links(client, file_id.dc_id, pool["auth_key"], pool["test"], pool["sessions"])
     gate = await speedlimit.gate_for(client, "download")
     gate.set_limit(parallel)
     pauses, paused, started = gate.pauses, gate.paused_seconds, time.monotonic()
     try:
         if size:
             moved = await downloader.fetch_to_file(
-                lambda n, offset: _chunk(sessions[n % len(sessions)], gate, location, offset, on_wait),
-                path, size, (file_id.media_id, size), parallel, progress)
+                lambda n, offset: _chunk(links, n, gate, location, offset, on_wait),
+                path, size, (file_id.media_id, size), parallel, progress,
+                lambda: time.monotonic() >= gate.until)  # no duplicates during a Telegram pause
         else:
-            moved = await _sequential(sessions[0], gate, location, path, progress, on_wait)
+            moved = await _sequential(links, gate, location, path, progress, on_wait)
     except (UseLibrary, asyncio.CancelledError, speedlimit.FloodTooLong):
         raise
     except Exception:
         # a broken / revoked DC session must not be reused by the next attempt
         client._dc_keys.pop(file_id.dc_id, None)
+        await links.settle()
         await _drop_dc(client, file_id.dc_id)
         raise
+    finally:
+        await links.settle()
     if size >= TURBO_MIN_SIZE:
         took = max(time.monotonic() - started, 0.001)
         waited = min(gate.paused_seconds - paused, took)
         who = "bot" if key == "bot" else f"user login, Premium={getattr(client, '_is_premium', None)}"
         logger.info(
             f"Downloaded {moved / 1048576:.0f} MB in {took:.0f}s = {moved / 1048576 / took:.1f} MB/s | "
-            f"via {who} | {len(sessions)} connections x {parallel} parallel, DC{file_id.dc_id} | "
+            f"via {who} | {len(links)} connections x {parallel} parallel, DC{file_id.dc_id} | "
             f"Telegram speed limit: {gate.pauses - pauses} pause(s), {waited:.0f}s waiting, "
             f"{moved / 1048576 / max(took - waited, 0.001):.1f} MB/s while not paused")
 
 
-async def _sequential(session, gate, location, path, progress, on_wait):
+async def _sequential(links, gate, location, path, progress, on_wait):
     """Only for files whose size Telegram did not tell us."""
     part = path + ".part"
     done = 0
     with open(part, "wb") as out:
         while True:
-            data = await _chunk(session, gate, location, done, on_wait)
+            for attempt in range(downloader.PART_FAILURES):
+                try:
+                    data = await _chunk(links, attempt, gate, location, done, on_wait)
+                    break
+                except OSError:
+                    if attempt == downloader.PART_FAILURES - 1:
+                        raise
+                    await asyncio.sleep(min(attempt + 1, 5))
             out.write(data)
             done += len(data)
             if progress:
@@ -276,15 +361,16 @@ async def download(client, key, file_id_str, path, size=0, report=None, on_wait=
                 try:
                     await _direct(client, key, file_id_str, path, size, progress, on_wait)
                     return path
-                except OSError as e:
-                    if attempt == 3 or e.errno == errno.ENOSPC:
+                except (OSError, asyncio.TimeoutError, InternalServerError, ServiceUnavailable) as e:
+                    if getattr(e, "errno", None) == errno.ENOSPC:
                         raise
-                    logger.warning(f"Download interrupted ({e}); resuming")
-                except asyncio.TimeoutError:
                     if attempt == 3:
-                        raise
-                    logger.warning("Download timed out; resuming")
-                await asyncio.sleep(attempt * 3)
+                        logger.warning(f"Turbo download failed ({e}); switching to the backup downloader")
+                        if os.path.exists(path + ".part"):
+                            os.remove(path + ".part")
+                        break
+                    logger.warning(f"Download interrupted ({e}); resuming")
+                await asyncio.sleep(attempt * 2)
         except UseLibrary as e:
             logger.info(f"Using library downloader: {e}")
         finally:

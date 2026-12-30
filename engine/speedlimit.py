@@ -15,6 +15,7 @@ Importing this module patches Session.invoke once (for Pyrogram's own upload and
 download workers).
 """
 import asyncio
+import contextvars
 import os
 import time
 
@@ -24,18 +25,20 @@ from logger import LOGGER
 
 logger = LOGGER(__name__)
 
-VERSION = "v7"
+VERSION = "v8"
 MAX_FLOOD_WAIT = int(os.environ.get("MAX_FLOOD_WAIT", "3600"))  # longer than this -> stop the task
 QUIET_SECONDS = 60      # shorter pauses are waited out without telling the user
 MAX_PARALLEL = 4        # upload requests in flight per account
 # turbo download: chunk requests in flight per account (env TURBO_PARALLEL)
 DOWNLOAD_PARALLEL = max(1, min(98, int(os.environ.get("TURBO_PARALLEL", "32"))))
-RECOVER_AFTER = 32      # successful requests before one more parallel request is allowed
-DOWNLOAD_RECOVER_AFTER = 8  # downloads climb back to turbo speed sooner after a pause
+RECOVER_AFTER = 4       # successful requests before one more parallel request is allowed
+DOWNLOAD_RECOVER_AFTER = 2  # climb back to turbo speed quickly after a pause
 MARGIN = 0.5            # added to Telegram's wait, only to absorb clock jitter
 
 _KINDS = {"GetFile": "download", "SaveFilePart": "upload", "SaveBigFilePart": "upload"}
 _GATES = {}
+# set while a gate is running a request, so a retry inside it never takes a second slot
+_IN_GATE = contextvars.ContextVar("in_gate", default=False)
 
 
 class FloodTooLong(Exception):
@@ -81,9 +84,9 @@ class Gate:
         if now - self.eased < 10:
             return
         self.eased = now
-        self.limit = max(8, self.limit // 2)
-        self.window = min(self.window, self.limit)
-        logger.warning(f"Connection trouble ({self.name}); parallel requests lowered to {self.limit}")
+        self.window = max(min(8, self.limit), self.window // 2)  # climbs back by itself
+        self.streak = 0
+        logger.warning(f"Connection trouble ({self.name}); parallel requests lowered to {self.window} for now")
 
     async def _enter(self, on_wait):
         while True:
@@ -112,9 +115,9 @@ class Gate:
         self.paused_seconds += until - max(self.until, now)
         self.until = until
         self.streak = 0
-        # FloodPremiumWait on a download is a speed quota: wait the full time, then carry on with
-        # the same parallelism. Dropping to one request only wasted the time between two pauses.
-        if not (self.kind == "download" and type(error).__name__ == "FloodPremiumWait"):
+        # FloodPremiumWait is a speed quota: wait the full time, then carry on with the same
+        # parallelism. Dropping to one request only wasted the time between two pauses.
+        if type(error).__name__ != "FloodPremiumWait":
             self.window = 1
         if new_pause:
             self.pauses += 1
@@ -126,6 +129,7 @@ class Gate:
         """factory() -> a fresh coroutine; repeated after the wait Telegram asked for."""
         while True:
             await self._enter(on_wait)
+            token = _IN_GATE.set(True)
             try:
                 result = await factory()
             except Exception as e:
@@ -134,6 +138,7 @@ class Gate:
                 self._limited(e)
                 continue
             finally:
+                _IN_GATE.reset(token)
                 self.active -= 1
                 self.freed.set()
             self.streak += 1
@@ -172,6 +177,8 @@ def _install():
         # sleep_threshold=0 means the caller (engine.transfer) already uses a gate
         if kind is None or kwargs.get("sleep_threshold") == 0:
             return await original(self, query, *args, **kwargs)
+        if _IN_GATE.get():  # Pyrogram retrying on its own: the slot is already taken
+            return await original(self, query, *args, **{**kwargs, "sleep_threshold": 0})
         gate = await gate_for(getattr(self, "client", self), kind)
         kwargs["sleep_threshold"] = 0  # make Pyrogram raise, so the gate sees every limit
         return await gate.run(lambda: original(self, query, *args, **kwargs))
