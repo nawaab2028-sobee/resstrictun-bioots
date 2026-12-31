@@ -202,6 +202,27 @@ class Database:
         for w in words:
             current_repl.pop(w, None)
         await self.col.update_one({'id': int(id)}, {'$set': {'replace_words': current_repl}})
+    # Replace words as a list of (old, new): words with "." or "$" cannot break MongoDB keys
+    async def get_replace_pairs(self, id):
+        user = await self._user(id)
+        pairs = user.get('replace_pairs')
+        if pairs is None:  # saved by the old command
+            pairs = list((user.get('replace_words') or {}).items())
+        return [(str(old), str(new)) for old, new in pairs if old]
+
+    async def set_replace_pairs(self, id, pairs):
+        await self.col.update_one({'id': int(id)}, {
+            '$set': {'replace_pairs': [list(p) for p in pairs]}, '$unset': {'replace_words': ""}}, upsert=True)
+
+    # Custom filters: only the switched-off types are stored, so everything is on by default
+    async def get_disabled_types(self, id):
+        user = await self._user(id)
+        return set(user.get('disabled_types', []))
+
+    async def set_type_enabled(self, id, kind, enabled):
+        action = '$pull' if enabled else '$addToSet'
+        await self.col.update_one({'id': int(id)}, {action: {'disabled_types': kind}}, upsert=True)
+
     # --------------------------------------------------------
     # NEW FEATURES: Daily Limits (Free User Restriction)
     # --------------------------------------------------------
