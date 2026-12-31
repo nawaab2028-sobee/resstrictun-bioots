@@ -172,31 +172,76 @@ def _join(chars):
     return "".join(out)
 
 
-def remove_keywords(html_text, keywords):
-    """Returns the HTML without the keywords. Unchanged input is returned as it is."""
-    if not html_text or not keywords:
+def _pair_spans(text, pairs, taken):
+    """[(start, end, new)] of the replace words; longest first, never overlapping."""
+    found = []
+    for old, new in sorted(pairs, key=lambda p: len(p[0]), reverse=True):
+        for a, b in _keyword_spans(text, old):
+            if not taken.intersection(range(a, b)):
+                taken.update(range(a, b))
+                found.append((a, b, new))
+    return found
+
+
+def replace_in_name(name, pairs):
+    """Replace words applied to a file name (the extension stays)."""
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    for a, b, new in sorted(_pair_spans(stem, pairs, set()), reverse=True):
+        stem = stem[:a] + new + stem[b:]
+    stem = stem.replace("/", " ").replace("\\", " ").replace("\0", "").strip(". ")
+    stem = stem.encode()[:180].decode(errors="ignore")
+    return stem + dot + ext if stem else name
+
+
+def remove_keywords(html_text, keywords, replacements=()):
+    """
+    Returns the HTML with replace words swapped and keywords removed, in one pass
+    (so a new word is never replaced or removed again). Unchanged input is returned as it is.
+    """
+    if not html_text or not (keywords or replacements):
         return html_text or ""
     parser = _Split()
     parser.feed(html_text)
     parser.close()
     chars = parser.chars
     text = "".join(c for c, _ in chars)
-    drop = set()
+    taken, inserts, linked = set(), {}, False
+    for a, b, new in _pair_spans(text, replacements, taken):
+        inserts[a] = [(ch, chars[a][1]) for ch in new]  # keeps the old word's formatting
+    drop = set(taken) - set(inserts)
+    for old, new in replacements:  # hidden link behind a word
+        if _LINK_PREFIX.match(old):
+            rx = _link_regex(old)
+            for number, href in list(parser.links.items()):
+                if rx.fullmatch(href):
+                    start = f'<a href="{_html.escape(new)}">'
+                    chars = [(c, tuple((n, t, start) if n == number else (n, t, s) for n, t, s in tags))
+                             for c, tags in chars]
+                    inserts = {i: [(c, tuple((n, t, start) if n == number else (n, t, s) for n, t, s in tags))
+                                   for c, tags in v] for i, v in inserts.items()}
+                    parser.links[number] = new
+                    linked = True
     # longest first, so a short keyword cannot break a longer one
     for keyword in sorted(keywords, key=len, reverse=True):
         for a, b in _keyword_spans(text, keyword):
-            drop.update(range(a, b))
+            if not taken.intersection(range(a, b)):
+                drop.update(range(a, b))
         if _LINK_PREFIX.match(keyword):  # hidden link behind a word
             rx = _link_regex(keyword)
             hit = {i for i, href in parser.links.items() if rx.fullmatch(href)}
             if hit:
                 drop.update(n for n, (_, tags) in enumerate(chars) if any(t[0] in hit for t in tags))
-    if not drop:
+    if not (drop or inserts or linked):
         return html_text
 
     lines, line, touched = [], [], False
     for n, item in enumerate(chars + [("\n", ())]):
-        if item[0] != "\n":
+        if n in inserts:
+            line.extend(inserts[n])
+            continue
+        if item[0] != "\n" or n in taken:
             if n in drop:
                 touched = True
             else:

@@ -90,6 +90,24 @@ COMMANDS_TXT = """<b>📜 All Available Commands</b>
 /del_caption — Remove caption
 </blockquote>
 
+<b>🔁 Replace Words</b>
+<blockquote>
+/set_repl_word Old&amp;New,Old2&amp;New2
+/see_repl_word — Your list
+/rem_repl_word Old,Old2
+</blockquote>
+
+<b>🌟 Custom Filters</b>
+<blockquote>
+/filters — Choose which message types you get
+</blockquote>
+
+<b>🔄 Subscription Transfer</b>
+<blockquote>
+/transfer Old_ID&amp;New_ID
+/regain_subscription New_ID&amp;Old_ID
+</blockquote>
+
 <b>🖼 Thumbnail</b>
 <blockquote>
 /set_thumb — Reply to photo

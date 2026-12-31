@@ -25,6 +25,7 @@ async def settings_menu(client: Client, message: Message):
             InlineKeyboardButton("🖼 Thumbnail", callback_data="thumb_btn"),
             InlineKeyboardButton("📝 Caption", callback_data="caption_btn")
         ],
+        [InlineKeyboardButton("🌟 Custom Filters", callback_data="flt:menu")],
         [InlineKeyboardButton("❌ Close Menu", callback_data="close_btn")]
     ])
     text = (
@@ -196,6 +197,7 @@ async def settings_callbacks(client: Client, callback_query: CallbackQuery):
                 InlineKeyboardButton("🖼 Thumbnail", callback_data="thumb_btn"),
                 InlineKeyboardButton("📝 Caption", callback_data="caption_btn")
             ],
+            [InlineKeyboardButton("🌟 Custom Filters", callback_data="flt:menu")],
             [InlineKeyboardButton("❌ Close Menu", callback_data="close_btn")]
         ])
        

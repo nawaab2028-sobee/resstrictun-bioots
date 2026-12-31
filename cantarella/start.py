@@ -10,6 +10,7 @@ import time
 from collections import deque
 import shutil
 import pyrogram
+import pyrogram.utils
 import requests
 import hashlib 
 import html
@@ -32,7 +33,7 @@ FATAL_DEST_ERRORS = tuple(
     ) if hasattr(_perr, _n)
 )
 from database.db import db
-from cantarella.caption import original_html, build_caption, fit_caption, remove_keywords
+from cantarella.caption import original_html, build_caption, fit_caption, remove_keywords, replace_in_name
 from cantarella.thumbnail import prepare_thumb
 import math
 from logger import LOGGER
@@ -172,6 +173,11 @@ def get_message_type(msg):
     if getattr(msg, 'video', None): return "Video"
     if getattr(msg, 'photo', None): return "Photo"
     if getattr(msg, 'audio', None): return "Audio"
+    if getattr(msg, 'animation', None): return "Animation"
+    if getattr(msg, 'voice', None): return "Voice"
+    if getattr(msg, 'video_note', None): return "Video_note"
+    if getattr(msg, 'sticker', None): return "Sticker"
+    if getattr(msg, 'poll', None): return "Poll"
     if getattr(msg, 'text', None): return "Text"
     return None
 # --------------------------------------------------------
@@ -184,9 +190,21 @@ def get_message_type(msg):
 # silently ignored) the moment the link had extra text around it
 # or wasn't in the exact expected shape.
 # --------------------------------------------------------
+# pyrogram versions with an old limit reject newer (large) channel ids
+pyrogram.utils.MIN_CHANNEL_ID = min(getattr(pyrogram.utils, "MIN_CHANNEL_ID", 0), -1009999999999999)
+
+TME_ANY_RE = re.compile(r"(?<![\w.])(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?", re.I)
+
+
+def normalize_links(text):
+    """t.me/x, http://t.me/x, telegram.me/x and t.me/s/x all become https://t.me/x"""
+    return TME_ANY_RE.sub("https://t.me/", text or "")
+
+
 TME_PRIVATE_RE = re.compile(r"https?://t\.me/c/(\d+)(?:/\d+)?/(\d+)(?:-(\d+))?")
 TME_BATCH_RE = re.compile(r"https?://t\.me/b/([A-Za-z0-9_]+)/(\d+)(?:-(\d+))?")
-TME_PUBLIC_RE = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(\d+)(?:-(\d+))?")
+# public group topics are /name/<topic>/<message>: the last number is the message
+TME_PUBLIC_RE = re.compile(r"https?://t\.me/([A-Za-z0-9_]+)/(\d+)(?:/(\d+))?(?:-(\d+))?")
 def parse_telegram_link(text):
     """
     Finds a Telegram post link anywhere inside `text` and returns
@@ -196,6 +214,7 @@ def parse_telegram_link(text):
               or username (str) for public/batch
     Returns (None, None, None, None) if no recognizable link is found.
     """
+    text = normalize_links(text)
     m = TME_PRIVATE_RE.search(text)
     if m:
         channel_id = int("-100" + m.group(1))
@@ -209,8 +228,8 @@ def parse_telegram_link(text):
         return "batch", m.group(1), from_id, to_id
     m = TME_PUBLIC_RE.search(text)
     if m and m.group(1) not in ("c", "b"):
-        from_id = int(m.group(2))
-        to_id = int(m.group(3)) if m.group(3) else from_id
+        from_id = int(m.group(3) or m.group(2))
+        to_id = int(m.group(4)) if m.group(4) else from_id
         return "public", m.group(1), from_id, to_id
     return None, None, None, None
 # --------------------------------------------------------
@@ -265,11 +284,20 @@ def build_batch_status(done, failed, skipped, total, dest_label, state, elapsed)
         f"</blockquote>\n"
         f"<b>{state}</b>"
     )
+DOWNLOAD_BOX = ("<b>├─────────────┼───────────┤\n"
+                "│ 📤 Downloading ...  │\n"
+                "└─────────────┴───────────┘</b>\n")
+UPLOAD_BOX = ("<b>├─────────────┼───────────┤\n"
+              "│ 📤 Uploading...  │\n"
+              "└─────────────┴───────────┘</b>\n")
+
+
 class Progress:
     """Live transfer status kept in memory (no status files, no leftover watcher tasks)."""
 
     def __init__(self, smsg):
         self.smsg = smsg
+        self.header = DOWNLOAD_BOX
         self.reset()
 
     def reset(self):
@@ -279,7 +307,7 @@ class Progress:
 
     async def show(self, text):
         try:
-            await self.smsg.edit_text(text, parse_mode=enums.ParseMode.HTML)
+            await self.smsg.edit_text(self.header + text, parse_mode=enums.ParseMode.HTML)
         except Exception:
             pass  # a status edit must never break or delay the transfer
 
@@ -412,6 +440,7 @@ async def settings_panel(client, callback_query):
         [InlineKeyboardButton("🗑 Dump Chat Settings", callback_data="dump_chat_btn")],
         [InlineKeyboardButton("🖼 Manage Thumbnail", callback_data="thumb_btn")],
         [InlineKeyboardButton("📝 Edit Caption", callback_data="caption_btn")],
+        [InlineKeyboardButton("🌟 Custom Filters", callback_data="flt:menu")],
         [InlineKeyboardButton("⬅️ Return to Home", callback_data="start_btn")]
     ])
    
@@ -427,7 +456,7 @@ BUSY_TEXT = "<b>⚠️ A Task is Currently Processing.</b>\n<i>Please wait for c
 
 @Client.on_message(filters.text & filters.private & ~filters.regex("^/"))
 async def save(client: Client, message: Message):
-    if "https://t.me/" not in message.text:
+    if "https://t.me/" not in normalize_links(message.text):
         return
     user_id = message.from_user.id
 
@@ -473,6 +502,13 @@ class Batch:
         self.smsg = None
         self.error = None  # (text, stop_task) of the latest failure
         self.custom_thumb = None  # (thumb, full-size cover), prepared once per task
+        self.filtered = 0  # messages skipped by the user's Custom Filters
+        self.reasons = {}  # why messages were skipped -> [count, first id]
+
+    def skip(self, reason, msgid):
+        self.reasons.setdefault(reason, [0, msgid])[0] += 1
+        logger.info(f"Skipped {self.target}/{msgid} for {self.user_id}: {reason}")
+        return "skip"
 
     def fail(self, e, where):
         text, stop = errors.explain(e)
@@ -523,7 +559,7 @@ async def run_batch(client, message, job, kind, target, fromID, toID):
     total = toID - fromID + 1
     stats = {"done": 0, "failed": 0, "skipped": 0}
     start_ts = time.time()
-    pmsg = None
+    pmsg = note = None
     dest_label = "<i>This chat</i>"
     last_edit = [0.0]
     final_state = "✅ Task Finished"
@@ -577,12 +613,23 @@ async def run_batch(client, message, job, kind, target, fromID, toID):
                 logger.error(f"Could not send progress message: {e}")
 
         if kind == "private":
-            batch.bot_allowed = await requester_is_member(client, target, batch.user_id)
+            try:
+                batch.bot_allowed = await asyncio.wait_for(requester_is_member(client, target, batch.user_id), 20)
+            except asyncio.TimeoutError:
+                batch.bot_allowed = False
 
         if jobs.SLOTS.locked():
             await update_progress("🕒 Waiting in queue...", force=True)
             if pmsg is None:
                 await tell("<b>🕒 Queued.</b> <i>It starts automatically. /cancel to stop.</i>")
+
+        if total == 1 and pmsg is None:  # answer at once, even if Telegram is slow
+            try:
+                note = await client.send_message(
+                    message.chat.id, "<b>🔎 Fetching your post...</b>",
+                    reply_to_message_id=message.id, parse_mode=enums.ParseMode.HTML)
+            except Exception as e:
+                logger.info(f"Could not send the fetching note: {e}")
 
         last_error, repeats = None, 0
         for msgid in range(fromID, toID + 1):
@@ -629,6 +676,12 @@ async def run_batch(client, message, job, kind, target, fromID, toID):
             if msgid < toID:
                 await asyncio.sleep(1)  # existing delay between saves
 
+        for reason, (count, first) in batch.reasons.items():
+            what = f"Message {first}" if count == 1 else f"{count} messages (first: {first})"
+            await tell(f"<b>⚠️ {what} skipped</b>\n<i>{reason}</i>")
+        if batch.filtered:
+            await tell(f"<b>🌟 {batch.filtered} message(s) skipped by your filters.</b> <i>Change: /filters</i>")
+
     except asyncio.CancelledError:
         final_state = "🛑 Cancelled"
     except Exception as e:
@@ -641,7 +694,34 @@ async def run_batch(client, message, job, kind, target, fromID, toID):
             if batch.error and "/login" in batch.error[0]:
                 await clients.drop(batch.user_id)
         await update_progress(final_state, force=True)
+        if note is not None:
+            try:
+                await note.delete()
+            except Exception:
+                pass
         shutil.rmtree(f"downloads/{message.id}", ignore_errors=True)
+
+
+NOT_FOUND = ("Not found: it was deleted, the link is wrong, or your logged-in account cannot see it. "
+             "Open the link in that account to check.")
+EMPTY_AFTER_WORDS = "Nothing was left after your remove words."
+
+
+def unsupported_reason(msg):
+    if getattr(msg, "service", None):
+        return "This is a service message (topic created, pinned, joined...). It has no content."
+    kind = getattr(getattr(msg, "media", None), "value", None)
+    if kind:
+        return f"This content type is not supported: {kind}."
+    return "Telegram sent a content type that this bot's library cannot read."
+
+
+async def is_channel(client, target):
+    try:
+        chat = await asyncio.wait_for(client.get_chat(target), 20)
+        return chat.type == enums.ChatType.CHANNEL
+    except Exception:
+        return False
 
 
 async def get_source_message(batch, msgid, on_wait):
@@ -664,7 +744,8 @@ async def get_source_message(batch, msgid, on_wait):
             except Exception as e:
                 logger.info(f"Premium login cannot read {target}/{msgid}, using the bot: {e}")
         try:
-            msg = await flood.run(("bot", "fetch"), lambda: client.get_messages(target, msgid), on_wait)
+            msg = await flood.run(("bot", "fetch"), lambda: asyncio.wait_for(
+                client.get_messages(target, msgid), 60), on_wait)
             protected = getattr(msg, "has_protected_content", False) or getattr(
                 getattr(msg, "chat", None), "has_protected_content", False)
             if not msg.empty and not protected:
@@ -712,15 +793,23 @@ async def process_message(batch, msgid, update_progress):
         await update_progress(f"⏸ Telegram rate limit, resuming in {TimeFormatter(seconds * 1000)}", force=True)
 
     if batch.kind == "public":
-        probe = None
+        probe, hidden = None, False
         try:
-            probe = await flood.run(("bot", "fetch"), lambda: client.get_messages(batch.target, msgid), on_wait)
+            probe = await flood.run(("bot", "fetch"), lambda: asyncio.wait_for(
+                client.get_messages(batch.target, msgid), 60), on_wait)
             if probe.empty:
-                return "skip"
+                # In a group this often only means the bot cannot see it: try the user's login
+                if not await db.get_session(batch.user_id) and await is_channel(client, batch.target):
+                    return batch.skip(NOT_FOUND, msgid)
+                probe, hidden = None, True
         except (asyncio.CancelledError, flood.FloodTooLong):
             raise
         except Exception as e:
             logger.info(f"Bot could not inspect {batch.target}/{msgid}: {e}")
+        disabled = await db.get_disabled_types(batch.user_id)  # read every time: applies at once
+        if probe is not None and get_message_type(probe) in disabled:
+            batch.filtered += 1
+            return "skip"
         if probe is not None and await needs_reupload(batch, probe):
             # a copy would keep the old thumbnail, so download and upload it with the bot
             return await handle_restricted_content(batch, client, "bot", probe, msgid, on_wait)
@@ -728,13 +817,16 @@ async def process_message(batch, msgid, update_progress):
             extra = {} if batch.use_dump else {"reply_to_message_id": message.id}
             template = await db.get_caption(batch.user_id)
             keywords = await db.get_remove_keywords(batch.user_id)
+            pairs = await db.get_replace_pairs(batch.user_id)
+            if hidden or (probe is None and disabled):
+                raise ValueError("the bot cannot see or check this message")
             text = getattr(probe, "text", None)
-            if text and keywords:
+            if text and (keywords or pairs):
                 original = message_html(text)
-                cleaned = remove_keywords(original, keywords)
+                cleaned = remove_keywords(original, keywords, pairs)
                 if cleaned != original:
                     if not cleaned:
-                        return "skip"
+                        return batch.skip(EMPTY_AFTER_WORDS, msgid)
                     await send_with_retry(lambda: client.send_message(
                         batch.dest, cleaned, parse_mode=enums.ParseMode.HTML, **extra), on_wait)
                     await db.add_traffic(batch.user_id)
@@ -742,10 +834,10 @@ async def process_message(batch, msgid, update_progress):
             media_name = getattr(getattr(probe, "media", None), "value", None)
             media = getattr(probe, media_name, None) if media_name else None
             has_caption_slot = media_name in ("video", "document", "photo", "audio", "animation", "voice")
-            if has_caption_slot and (template or (keywords and probe.caption)):
+            if has_caption_slot and (template or ((keywords or pairs) and probe.caption)):
                 caption, is_html = user_caption(
                     probe, template, keywords, getattr(media, "file_name", None) or "",
-                    getattr(media, "file_size", 0) or 0)
+                    getattr(media, "file_size", 0) or 0, pairs)
                 extra["caption"] = caption
                 extra["parse_mode"] = enums.ParseMode.HTML if is_html else enums.ParseMode.DISABLED
             await send_with_retry(lambda: client.copy_message(
@@ -765,6 +857,11 @@ async def process_message(batch, msgid, update_progress):
     if status:
         return status
     if msg.empty:
+        return batch.skip(NOT_FOUND, msgid)
+    if not get_message_type(msg):
+        return batch.skip(unsupported_reason(msg), msgid)
+    if get_message_type(msg) in await db.get_disabled_types(batch.user_id):
+        batch.filtered += 1
         return "skip"
     return await handle_restricted_content(batch, account, key, msg, msgid, on_wait)
 
@@ -777,9 +874,9 @@ def message_html(value):
         return html.escape(str(value))
 
 
-def user_caption(msg, template, keywords, file_name, file_size):
-    """(caption, is_html): the original caption minus the keywords, plus the user's custom caption."""
-    original = remove_keywords(original_html(msg), keywords)
+def user_caption(msg, template, keywords, file_name, file_size, pairs=()):
+    """(caption, is_html): the original caption with replace / remove words, plus the custom caption."""
+    original = remove_keywords(original_html(msg), keywords, pairs)
     caption = build_caption(template, original, file_name, humanbytes(file_size))
     return fit_caption(caption, 1024)
 
@@ -832,11 +929,36 @@ def safe_file_name(msg, msg_type, msgid):
     media = getattr(msg, msg_type.lower())
     name = os.path.basename((getattr(media, "file_name", None) or "").replace("\\", "/")).strip(". ")
     if not name:
-        ext = {"Photo": ".jpg", "Video": ".mp4", "Audio": ".mp3"}.get(msg_type) or \
+        ext = {"Photo": ".jpg", "Video": ".mp4", "Audio": ".mp3", "Animation": ".mp4",
+               "Voice": ".ogg", "Video_note": ".mp4"}.get(msg_type) or \
             mimetypes.guess_extension(getattr(media, "mime_type", "") or "") or ".bin"
         name = f"{msg_type.lower()}_{msgid}{ext}"
     stem, ext = os.path.splitext(name)
     return stem.encode()[:180].decode(errors="ignore") + ext[:20]
+
+
+async def send_poll_copy(client, chat_id, poll, on_wait):
+    """A new poll with the same question and options; as text if Telegram refuses it."""
+    def plain(value):
+        return str(getattr(value, "text", value))
+
+    question = plain(poll.question)
+    options = [plain(o.text) for o in poll.options]
+    settings = dict(is_anonymous=bool(getattr(poll, "is_anonymous", True)),
+                    allows_multiple_answers=bool(getattr(poll, "allows_multiple_answers", False)))
+    option_type = getattr(pyrogram.types, "InputPollOption", None)
+    attempts = [options] + ([[option_type(text=o) for o in options]] if option_type else [])
+    for choices in attempts:
+        try:
+            return await send_with_retry(
+                lambda: client.send_poll(chat_id, question, choices, **settings), on_wait)
+        except (asyncio.CancelledError, flood.FloodTooLong):
+            raise
+        except Exception as e:
+            logger.info(f"Poll could not be re-created: {e}")
+    text = "📊 " + question + "\n\n" + "\n".join(f"• {o}" for o in options)
+    await send_with_retry(lambda: client.send_message(
+        chat_id, text[:4096], parse_mode=enums.ParseMode.DISABLED), on_wait)
 
 
 async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
@@ -845,11 +967,21 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
     if not msg_type:
         return "skip"
 
+    if msg_type == "Poll":
+        try:
+            await send_poll_copy(client, dest_chat, msg.poll, on_wait)
+            return "ok"
+        except (asyncio.CancelledError, flood.FloodTooLong):
+            raise
+        except Exception as e:
+            return batch.fail(e, "send")
+
     if msg_type == "Text":
         try:
             keywords = await db.get_remove_keywords(batch.user_id)
+            pairs = await db.get_replace_pairs(batch.user_id)
             original = message_html(msg.text)
-            cleaned = remove_keywords(original, keywords)
+            cleaned = remove_keywords(original, keywords, pairs)
             if cleaned == original:
                 await send_with_retry(lambda: client.send_message(
                     dest_chat, msg.text, entities=msg.entities), on_wait)
@@ -857,7 +989,7 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
                 await send_with_retry(lambda: client.send_message(
                     dest_chat, cleaned, parse_mode=enums.ParseMode.HTML), on_wait)
             else:
-                return "skip"  # the whole message was removed keywords
+                return batch.skip(EMPTY_AFTER_WORDS, msgid)
             return "ok"
         except (asyncio.CancelledError, flood.FloodTooLong):
             raise
@@ -882,14 +1014,15 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
     smsg = None
     try:
         smsg = await send_with_retry(lambda: client.send_message(
-            message.chat.id, '<b>⬇️ Starting Download...</b>',
+            message.chat.id, DOWNLOAD_BOX + '<b>⬇️ Starting Download...</b>',
             reply_to_message_id=message.id, parse_mode=enums.ParseMode.HTML), on_wait)
         progress = Progress(smsg)
 
         async def paused(seconds):
             await progress.flood(seconds)
 
-        path = f"{temp_dir}/{safe_file_name(msg, msg_type, msgid)}"
+        pairs = await db.get_replace_pairs(batch.user_id)
+        path = f"{temp_dir}/{replace_in_name(safe_file_name(msg, msg_type, msgid), pairs)}"
         for attempt in (1, 2):
             try:
                 await transfer.download(account, key, media.file_id, path, file_size, progress, paused)
@@ -906,7 +1039,7 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
         if msg_type != "Photo":
             ph_path, cover_path = await custom_thumbnail(batch)
         remove_old = is_video_media(msg_type, media) and await db.get_auto_remove_thumb(batch.user_id)
-        if not ph_path and not remove_old and msg_type in ("Video", "Document") and getattr(media, "thumbs", None):
+        if not ph_path and not remove_old and msg_type in ("Video", "Document", "Animation") and getattr(media, "thumbs", None):
             try:
                 ph_path = await transfer.download(account, key, media.thumbs[0].file_id, f"{temp_dir}/thumb.jpg")
             except asyncio.CancelledError:
@@ -938,7 +1071,7 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
 
         template = await db.get_caption(batch.user_id)
         keywords = await db.get_remove_keywords(batch.user_id)
-        final_caption, is_html = user_caption(msg, template, keywords, os.path.basename(path), file_size)
+        final_caption, is_html = user_caption(msg, template, keywords, os.path.basename(path), file_size, pairs)
         parse_mode = enums.ParseMode.HTML if is_html else enums.ParseMode.DISABLED
 
         async def deliver(caption, mode, cover):
@@ -954,6 +1087,19 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
                                              **common, **extra)
                 if msg_type == "Audio":
                     return client.send_audio(dest_chat, path, thumb=ph_path, progress=report, **common)
+                length = getattr(media, "duration", 0) or 0
+                if msg_type == "Animation":
+                    return client.send_animation(
+                        dest_chat, path, duration=length, width=media.width or 0, height=media.height or 0,
+                        thumb=ph_path, progress=report, **common)
+                if msg_type == "Voice":
+                    return client.send_voice(dest_chat, path, duration=length, progress=report, **common)
+                if msg_type == "Video_note":
+                    return client.send_video_note(
+                        dest_chat, path, duration=length, length=getattr(media, "length", 0) or 1,
+                        thumb=ph_path, progress=report)
+                if msg_type == "Sticker":
+                    return client.send_sticker(dest_chat, path, progress=report)
                 return client.send_photo(dest_chat, path, **common)
 
             async def attempt_send():
@@ -965,6 +1111,7 @@ async def handle_restricted_content(batch, account, key, msg, msgid, on_wait):
 
             await send_with_retry(attempt_send, paused)
 
+        progress.header = UPLOAD_BOX
         await progress.show("<b>⬆️ Starting Upload...</b>")
         try:
             await deliver(final_caption, parse_mode, cover_path)
